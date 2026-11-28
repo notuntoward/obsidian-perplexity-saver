@@ -179,6 +179,34 @@ aliases:
 		expect(modal.getSuggestions("").map((result) => result.item)).toEqual([noteInfo, secondNote]);
 	});
 
+	it("ranks an exact citekey match above a weaker title-prefix match", () => {
+		const titlePrefixMatch = {
+			file: Object.assign(Object.create(TFile.prototype), {
+				path: "lit/lit_notes/Prefix.md",
+				basename: "Prefix",
+			}),
+			title: "Storoschukian fitness review",
+			aliases: [],
+			citekey: "Other25",
+		};
+		const exactCitekeyMatch = {
+			file: Object.assign(Object.create(TFile.prototype), {
+				path: "lit/lit_notes/Storoschuk25.md",
+				basename: "Storoschuk25",
+			}),
+			title: "Unrelated article",
+			aliases: [],
+			citekey: "Storoschuk25zone2efficacyGeneralPop",
+		};
+
+		const modal = new LitNoteSelectModal(
+			{} as any,
+			[titlePrefixMatch, exactCitekeyMatch],
+			() => {}
+		);
+		expect(modal.getSuggestions("storoschuk")[0].item).toBe(exactCitekeyMatch);
+	});
+
 	it("Level 2 modal displays option displayText", () => {
 		const option = {
 			displayText: "Multi-type concept drift",
