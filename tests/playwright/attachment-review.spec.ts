@@ -170,7 +170,7 @@ test("duplicate-note explanations show both links and open the selected note", a
 	})).toEqual(["lit/second.md", "skip"]);
 });
 
-test("attachment review exposes file roles and choices at desktop and narrow widths", async ({ page }) => {
+test("attachment review exposes file roles and choices at desktop and narrow widths", async ({ page }, testInfo) => {
 	await page.evaluate(() => {
 		const api = (window as Window & { AttachmentReview?: {
 			withNoteDecisionSession: (app: object, run: (session: {
@@ -179,7 +179,7 @@ test("attachment review exposes file roles and choices at desktop and narrow wid
 		}; decision?: string }).AttachmentReview;
 		if (!api) throw new Error("Attachment review bundle is unavailable.");
 		void api.withNoteDecisionSession({}, (session) => session.ask(
-			"Review attachment links", "Choose how to update the note's links.",
+			"Review attachment links", "Choose how to update the note's links. Unmatched links are not paired by filename or extension; review before changing them.",
 			[{ label: "Continue", value: "create" }, { label: "Cancel", value: "cancel" }],
 			[{
 				kind: "body", label: "Another note link to old.pdf",
@@ -214,6 +214,7 @@ test("attachment review exposes file roles and choices at desktop and narrow wid
 	await expect(modal.getByText("Zotero attachment:", { exact: false })).toBeVisible();
 	await expect(modal.getByText("Obsidian note link target: missing/paper.pdf")).toBeVisible();
 	await expect(modal.getByText("The Obsidian note link could not be resolved.")).toBeVisible();
+	await expect(modal.getByText("Unmatched links are not paired by filename or extension; review before changing them.")).toBeVisible();
 	await expect(modal.getByRole("link", { name: "Paper title" })).toHaveAttribute("href", "zotero://select/library/items/ITEM1234");
 	await expect(modal.getByRole("link", { name: "note.md" })).toBeVisible();
 	await expect(modal.getByRole("button", { name: "Copy Zotero item key" })).toBeVisible();
@@ -226,6 +227,7 @@ test("attachment review exposes file roles and choices at desktop and narrow wid
 	for (const width of [1024, 320]) {
 		await page.setViewportSize({ width, height: 768 });
 		expect(await modal.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+		await page.screenshot({ path: testInfo.outputPath(`attachment-review-${width}.png`) });
 	}
 	await change.check();
 	await modal.getByRole("button", { name: "Continue" }).click();

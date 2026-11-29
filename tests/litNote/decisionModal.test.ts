@@ -395,6 +395,46 @@ describe("askNoteDecision", () => {
 		}
 	});
 
+	it("opens the attachment-review note in another window without cancelling the review", async () => {
+		state.doc = document.implementation.createHTMLDocument("pop-out");
+		const openLinkText = vi.fn().mockResolvedValue(undefined);
+		const app = { workspace: { openLinkText } } as unknown as App;
+		const promise = withNoteDecisionSession(app, (session) => session.ask(
+			"Attachment links differ",
+			"One note attachment link could not be matched to Zotero attachments.",
+			[{ label: "Continue", value: "create", cta: true }, { label: "Cancel", value: "cancel" }],
+			[{
+				kind: "note",
+				label: "Obsidian note link target: missing.pdf",
+				options: [
+					{ label: "Keep this link in the Obsidian note", value: "keep" },
+					{ label: "Remove this link from the Obsidian note", value: "remove" },
+				],
+				defaultValue: "keep",
+			}],
+			{ title: "Paper", itemkey: "ABC", libraryURI: "library", notePath: "lit/note.md" },
+		));
+		await settleMicrotasks();
+		const modal = latestModal();
+		let settled = false;
+		void promise.then(() => { settled = true; });
+		try {
+			const link = modal.contentEl.querySelector<HTMLAnchorElement>('a[href="#"]')!;
+			link.click();
+			await settleMicrotasks();
+			expect(openLinkText).toHaveBeenCalledWith("lit/note.md", "", "window");
+			expect(modal.closed).toBe(false);
+			expect(settled).toBe(false);
+			expect(modal.contentEl.textContent).toContain("keeps this attachment review open");
+			expect(createdNotices.at(-1)?.message).toBe("Return to this Obsidian window to continue the attachment review.");
+			findButton("Cancel").click();
+			await expect(promise).resolves.toBe("cancel");
+		} finally {
+			if (!modal.closed) modal.close();
+			await promise;
+		}
+	});
+
 	it("directs a checked-note review back to the review list instead of retrying the update", async () => {
 		const openLinkText = vi.fn().mockResolvedValue(undefined);
 		const app = { workspace: { openLinkText } } as unknown as App;

@@ -1,7 +1,7 @@
 import { stat } from "fs/promises";
 import path from "path";
 import { FileSystemAdapter, parseLinktext, TFile } from "obsidian";
-import type { App } from "obsidian";
+import type { App, CachedMetadata } from "obsidian";
 import type { IdenticalAttachment } from "./attachmentIdentity";
 
 interface FileIdentity {
@@ -25,10 +25,11 @@ export async function assertAttachmentsUnshared(
 	if (!app.metadataCache.resolvedLinks || !app.metadataCache.unresolvedLinks) {
 		throw new Error("Obsidian's link index is unavailable; duplicate attachments were not removed.");
 	}
+	const metadata = new Map<string, CachedMetadata>();
 	for (const file of app.vault.getMarkdownFiles()) {
-		if (!app.metadataCache.getFileCache(file)) {
-			throw new Error(`Obsidian has not indexed ${file.path}; duplicate attachments were not removed.`);
-		}
+		const cache = app.metadataCache.getFileCache(file);
+		if (!cache) throw new Error(`Obsidian has not indexed ${file.path}; duplicate attachments were not removed.`);
+		metadata.set(file.path, cache);
 	}
 	const identities = new Map<string, FileIdentity>();
 	async function identity(absolutePath: string): Promise<FileIdentity> {
@@ -41,10 +42,25 @@ export async function assertAttachmentsUnshared(
 		identities.set(absolutePath, value);
 		return value;
 	}
+	const linkedIdentities = new Map<string, FileIdentity | undefined>();
+	async function linkedIdentity(absolutePath: string): Promise<FileIdentity | undefined> {
+		if (linkedIdentities.has(absolutePath)) return linkedIdentities.get(absolutePath);
+		try {
+			const target = await identity(absolutePath);
+			linkedIdentities.set(absolutePath, target);
+			return target;
+		} catch (error) {
+			if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+			console.warn("Ignoring a missing indexed link target during duplicate attachment checks:", absolutePath);
+			linkedIdentities.set(absolutePath, undefined);
+			return undefined;
+		}
+	}
 	const zoteroIdentities = [];
 	for (const attachmentPath of zoteroPaths) zoteroIdentities.push(await identity(attachmentPath));
-	for (const pair of pairs) {
-		if (pair.note.path === pair.zotero.path) continue;
+	const duplicatePairs = pairs.filter((pair) => pair.note.path !== pair.zotero.path);
+	const duplicatePaths = new Map<string, string>();
+	for (const pair of duplicatePairs) {
 		const duplicate = await identity(adapter.getFullPath(pair.note.path));
 		const survivor = await identity(adapter.getFullPath(pair.zotero.path));
 		if (sameFile(duplicate, survivor)) {
@@ -56,57 +72,57 @@ export async function assertAttachmentsUnshared(
 		if (zoteroIdentities.some((candidate) => sameFile(candidate, duplicate))) {
 			throw new Error(`Another Zotero attachment uses ${pair.note.path}; it was not removed.`);
 		}
-		const note = app.vault.getAbstractFileByPath(notePath);
-		if (!(note instanceof TFile)) throw new Error("The literature note is unavailable for checking attachment links.");
-		const cache = app.metadataCache.getFileCache(note);
-		if (!cache) throw new Error("The literature note is not indexed; duplicate attachments were not removed.");
-		const extension = path.extname(pair.note.path).toLowerCase();
-		const basename = path.basename(pair.note.path, path.extname(pair.note.path)).toLowerCase();
-		const couldReferToDuplicate = (linkPath: string): boolean => {
-			const linkExtension = path.extname(linkPath).toLowerCase();
-			return linkExtension === extension ||
-				(!linkExtension && path.basename(linkPath).toLowerCase() === basename);
-		};
-		for (const reference of cache.frontmatterLinks ?? []) {
-			const linkPath = parseLinktext(reference.link).path;
-			const target = app.metadataCache.getFirstLinkpathDest(linkPath, notePath);
-			if (target instanceof TFile && sameFile(await identity(adapter.getFullPath(target.path)), duplicate)) {
-				throw new Error(`The literature note has a property linking to ${pair.note.path}; it was not removed.`);
-			}
-			if (!target && couldReferToDuplicate(linkPath)) {
-				throw new Error(`An unresolved literature-note property could refer to ${pair.note.path}; it was not removed.`);
-			}
+		duplicatePaths.set(`${duplicate.dev}:${duplicate.ino}`, pair.note.path);
+	}
+	if (!duplicatePairs.length) return;
+	const duplicateForTarget = async (file: TFile): Promise<string | undefined> => {
+		const target = await linkedIdentity(adapter.getFullPath(file.path));
+		return target && duplicatePaths.get(`${target.dev}:${target.ino}`);
+	};
+	const possibleDuplicate = (linkPath: string): IdenticalAttachment | undefined => {
+		const extension = path.extname(linkPath).toLowerCase();
+		return duplicatePairs.find((pair) => {
+			const duplicateExtension = path.extname(pair.note.path);
+			return extension === duplicateExtension.toLowerCase() ||
+				(!extension && path.basename(linkPath).toLowerCase() === path.basename(pair.note.path, duplicateExtension).toLowerCase());
+		});
+	};
+	const note = app.vault.getAbstractFileByPath(notePath);
+	if (!(note instanceof TFile)) throw new Error("The literature note is unavailable for checking attachment links.");
+	const cache = metadata.get(note.path) ?? app.metadataCache.getFileCache(note);
+	if (!cache) throw new Error("The literature note is not indexed; duplicate attachments were not removed.");
+	for (const linkPath of new Set((cache.frontmatterLinks ?? []).map((reference) => parseLinktext(reference.link).path))) {
+		const target = app.metadataCache.getFirstLinkpathDest(linkPath, notePath);
+		const duplicatePath = target instanceof TFile ? await duplicateForTarget(target) : undefined;
+		if (duplicatePath) throw new Error(`The literature note has a property linking to ${duplicatePath}; it was not removed.`);
+		const possible = !target && possibleDuplicate(linkPath);
+		if (possible) throw new Error(`An unresolved literature-note property could refer to ${possible.note.path}; it was not removed.`);
+	}
+	for (const [source, cached] of metadata) {
+		if (source === notePath || source === previousNotePath) continue;
+		const links = new Set([...(cached.links ?? []), ...(cached.embeds ?? []), ...(cached.frontmatterLinks ?? [])].map((reference) => parseLinktext(reference.link).path));
+		for (const linkPath of links) {
+			const target = app.metadataCache.getFirstLinkpathDest(linkPath, source);
+			const duplicatePath = target instanceof TFile ? await duplicateForTarget(target) : undefined;
+			if (duplicatePath) throw new Error(`${source} also links to ${duplicatePath}; it was not removed.`);
+			const possible = !target && possibleDuplicate(linkPath);
+			if (possible) throw new Error(`An unresolved attachment link in ${source} could refer to ${possible.note.path}; it was not removed.`);
 		}
-		for (const source of app.vault.getMarkdownFiles()) {
-			if (source.path === notePath || source.path === previousNotePath) continue;
-			const metadata = app.metadataCache.getFileCache(source);
-			if (!metadata) throw new Error(`Obsidian has not indexed ${source.path}; duplicate attachments were not removed.`);
-			for (const reference of [...(metadata.links ?? []), ...(metadata.embeds ?? []), ...(metadata.frontmatterLinks ?? [])]) {
-				const linkPath = parseLinktext(reference.link).path;
-				const target = app.metadataCache.getFirstLinkpathDest(linkPath, source.path);
-				if (target instanceof TFile && sameFile(await identity(adapter.getFullPath(target.path)), duplicate)) {
-					throw new Error(`${source.path} also links to ${pair.note.path}; it was not removed.`);
-				}
-				if (!target && couldReferToDuplicate(linkPath)) {
-					throw new Error(`An unresolved attachment link in ${source.path} could refer to ${pair.note.path}; it was not removed.`);
-				}
-			}
+	}
+	for (const [source, destinations] of Object.entries(app.metadataCache.unresolvedLinks)) {
+		if (source === notePath || source === previousNotePath) continue;
+		for (const linkPath of Object.keys(destinations)) {
+			const possible = possibleDuplicate(parseLinktext(linkPath).path);
+			if (possible) throw new Error(`An unresolved attachment link in ${source} could refer to ${possible.note.path}; it was not removed.`);
 		}
-		for (const [source, destinations] of Object.entries(app.metadataCache.unresolvedLinks)) {
-			if (source !== notePath && source !== previousNotePath &&
-				Object.keys(destinations).some((link) => couldReferToDuplicate(parseLinktext(link).path))) {
-				throw new Error(`An unresolved attachment link in ${source} could refer to ${pair.note.path}; it was not removed.`);
-			}
-		}
-		for (const [source, destinations] of Object.entries(app.metadataCache.resolvedLinks)) {
-			if (source === notePath || source === previousNotePath) continue;
-			for (const destination of Object.keys(destinations)) {
-				const file = app.vault.getAbstractFileByPath(destination);
-				if (!(file instanceof TFile)) throw new Error(`Obsidian's link index is stale: ${destination}`);
-				if (sameFile(await identity(adapter.getFullPath(file.path)), duplicate)) {
-					throw new Error(`${source} also links to ${pair.note.path}; it was not removed.`);
-				}
-			}
+	}
+	for (const [source, destinations] of Object.entries(app.metadataCache.resolvedLinks)) {
+		if (source === notePath || source === previousNotePath) continue;
+		for (const destination of Object.keys(destinations)) {
+			const file = app.vault.getAbstractFileByPath(destination);
+			if (!(file instanceof TFile)) throw new Error(`Obsidian's link index is stale: ${destination}`);
+			const duplicatePath = await duplicateForTarget(file);
+			if (duplicatePath) throw new Error(`${source} also links to ${duplicatePath}; it was not removed.`);
 		}
 	}
 }

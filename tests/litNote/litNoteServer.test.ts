@@ -581,17 +581,17 @@ describe("Lit Note Server", () => {
 		expect(allReviews()).toEqual([]);
 	});
 
-	it("records interrupted automatic attachment paths and applies an uncontroversial note update", async () => {
-		const notePath = `${FOLDER}/key.md`;
+	it.each(["key", "previous"])("records interrupted automatic attachment paths and applies the update from citekey %s", async (previousKey) => {
+		const notePath = `${FOLDER}/${previousKey}.md`;
 		const { app, files } = makeApp([notePath]);
-		files.get(notePath).basename = "key";
+		files.get(notePath).basename = previousKey;
 		const item = { title: "Work", citekey: "key", itemkey: "ABC", libraryURI: "library", attachments: [], automaticAttachments: true,
 		};
 		const paths = [{ itemkey: "FILE", sourcePath: "C:\\storage\\key.pdf", destinationPath: "C:\\vault\\key.pdf",
 			},
 		];
 		app.metadataCache.getFileCache.mockReturnValue({ frontmatter: {
-			category: ["literaturenote"], zotero_item_key: "ABC", zotero_library_uri: "library", citekey: "key",
+			category: ["literaturenote"], zotero_item_key: "ABC", zotero_library_uri: "library", citekey: previousKey,
 		},
 		});
 		app.vault.read = vi.fn().mockResolvedValue("unchanged note");
@@ -1872,6 +1872,22 @@ describe("Lit Note Server", () => {
 		expect(applied.results[0].status).toBe("updated");
 		const reused = await post(app, { action: "apply-sync", token, data: [item] });
 		expect(reused.results[0].status).toBe("error");
+	});
+
+	it("removes only the resolved review after a successful automatic prepared update", async () => {
+		const { app } = makeApp();
+		const item = { title: "Paper", citekey: "new", itemkey: "ABC", libraryURI: "library" };
+		const unrelated = { title: "Other paper", citekey: "other", itemkey: "DEF", libraryURI: "library" };
+		queueReview(item, "Old citation-key mismatch");
+		queueReview(unrelated, "Unrelated attachment mismatch");
+		vi.mocked(syncLitNote)
+			.mockResolvedValueOnce({ citekey: "new", status: "prepared", snapshot: "original note" })
+			.mockResolvedValueOnce({ citekey: "new", status: "updated" });
+		const prepared = await post(app, { action: "sync", data: [item] });
+		expect(allReviews()).toHaveLength(2);
+		const applied = await post(app, { action: "apply-sync", token: prepared.results[0].token, data: [item] });
+		expect(applied.results[0].status).toBe("updated");
+		expect(allReviews().map((review) => review.itemkey)).toEqual(["DEF"]);
 	});
 
 	it("rejects a changed Zotero attachment without applying the plan", async () => {

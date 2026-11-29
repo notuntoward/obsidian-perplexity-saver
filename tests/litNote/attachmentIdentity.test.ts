@@ -43,6 +43,14 @@ describe("attachment identity", () => {
 		expect(matches[0].note.sha256).toBe(matches[0].zotero.sha256);
 	});
 
+	it("reuses initial file stats while selecting among several differently sized candidates", async () => {
+		const f = await fixture({ "note.pdf": "same", "z1.pdf": "longer1", "z2.pdf": "longer22", "z3.pdf": "same" });
+		const matches = await findIdenticalAttachments(f.app, [f.files["note.pdf"]], [f.files["z1.pdf"], f.files["z2.pdf"], f.files["z3.pdf"]]);
+		expect(matches).toHaveLength(1);
+		expect(matches[0].zotero.path).toBe("z3.pdf");
+		expect(f.statFile.mock.calls.filter(([p]) => p === "note.pdf")).toHaveLength(2);
+	});
+
 	it("rejects a file that changes while its bytes are read", async () => {
 		const f = await fixture({ "note.pdf": "same", "z.pdf": "same" });
 		const readStat = f.statFile.getMockImplementation()!;

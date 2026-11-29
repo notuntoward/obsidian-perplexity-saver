@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App, FileSystemAdapter, TFile } from "obsidian";
+import type { ReferenceCache } from "obsidian";
 import { mkdtemp, mkdir, rm, rmdir, stat, unlink, writeFile } from "fs/promises";
 import { createHash } from "crypto";
 import { tmpdir } from "os";
@@ -310,6 +311,35 @@ describe("literature note reconciliation", () => {
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
+	});
+
+	it("preserves unmatched note attachment links after an automatic move", async () => {
+		const f = fixture();
+		f.item.citekey = "old";
+		f.item.attachments = [{
+			itemkey: "NEWATT",
+			isFile: true,
+			mode: "stored",
+			path: path.join(path.resolve("test-vault"), "attachments", "new.pdf"),
+		}];
+		const lookup = f.app.metadataCache.getFirstLinkpathDest;
+		f.app.metadataCache.getFirstLinkpathDest = (link, source) =>
+			link === "old.pdf" ? null : lookup(link, source);
+		f.setBody(
+			"> [!info]- [**Zotero**]()<!-- zotero-attachments:start --> | **[[old.pdf|PDF]]**<!-- zotero-attachments:end -->\n"
+		);
+
+		await finishAttachmentMove(f.app, { litNotesFolder: "lit" }, f.item, {
+			baseDirectory: "attachments",
+			automatic: true,
+			attachments: [],
+			linkNoteFiles: [],
+			trashNoteFiles: [],
+			extras: [],
+		});
+
+		expect(f.getBody()).toContain("[[old.pdf|PDF]]");
+		expect(f.getBody()).toContain("[[attachments/new.pdf|PDF]]");
 	});
 
 	it("makes an absolute in-vault attachment link relative without asking for review", async () => {
@@ -713,6 +743,135 @@ describe("literature note reconciliation", () => {
 		expect(review.map((row) => row.kind)).toEqual(["note", "note"]);
 	});
 
+	it.each(["missing", "zero-byte"])("automatically removes extra %s attachment links when both apps already link to the same file", async (kind) => {
+		const f = fixture();
+		f.item.citekey = "old";
+		const empty = Object.assign(new TFile(), { path: "attachments/empty.pdf", extension: "pdf" });
+		const lookup = f.app.metadataCache.getFirstLinkpathDest;
+		f.app.metadataCache.getFirstLinkpathDest = (link, source) => kind === "zero-byte" && link === "empty.pdf" ? empty : lookup(link, source);
+		f.app.vault.adapter.stat = vi.fn<typeof f.app.vault.adapter.stat>(async (p: string) => p === "attachments/new.pdf" ? { type: "file", size: 4, mtime: 0, ctime: 0 } : kind === "zero-byte" ? { type: "file", size: 0, mtime: 0, ctime: 0 } : null);
+		f.setBody("> [!info]- &nbsp;[**Zotero**](zotero://select/library/items/ABC)<!-- zotero-attachments:start --> | **[[attachments/new.pdf|PDF]]** | **[[empty.pdf|PDF]]**<!-- zotero-attachments:end -->\n\nPersonal notes.\n");
+		f.addBodyLink("[[empty.pdf#page=1|Extra attachment]]", "empty.pdf#page=1");
+		const prompt = vi.fn().mockResolvedValue("cancel");
+		const trash = vi.fn();
+		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { trashIdenticalAttachments: trash });
+		expect(result.status).toBe("updated");
+		expect(prompt).not.toHaveBeenCalled();
+		expect(trash).not.toHaveBeenCalled();
+		expect(f.getBody()).not.toContain("empty.pdf");
+		expect(f.getBody()).toContain("**[[attachments/new.pdf|PDF]]**");
+		expect(f.getBody()).toContain("Personal notes.");
+		f.app.metadataCache.getFileCache = () => ({ frontmatter: f.fm, links: [] });
+		const next = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt);
+		expect(next.status).toBe("skipped");
+		expect(prompt).not.toHaveBeenCalled();
+	});
+
+	it("locates matching notes with one cached literature-note scan", async () => {
+		const f = fixture();
+		f.item.citekey = "old";
+		f.item.attachments = [];
+		f.setBody("> [!info]- [**Zotero**]()<!-- zotero-attachments:start --><!-- zotero-attachments:end -->\n");
+		const files = vi.spyOn(f.app.vault, "getMarkdownFiles");
+		expect((await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", vi.fn())).status).toBe("skipped");
+		expect(files).toHaveBeenCalledTimes(1);
+	});
+
+	it("checks a repeated missing attachment only once before fresh write-time revalidation", async () => {
+		const f = fixture();
+		f.item.citekey = "old";
+		const statFile = vi.fn<typeof f.app.vault.adapter.stat>(async (p) => p === "attachments/new.pdf" ? { type: "file", size: 4, mtime: 0, ctime: 0 } : null);
+		f.app.vault.adapter.stat = statFile;
+		f.setBody("> [!info]- &nbsp;[**Zotero**](zotero://select/library/items/ABC)<!-- zotero-attachments:start --> | **[[attachments/new.pdf|PDF]]** | **[[missing.pdf|PDF]]**<!-- zotero-attachments:end -->\n");
+		const references: ReferenceCache[] = [];
+		for (const page of [1, 2, 3]) {
+			f.addBodyLink("[[missing.pdf#page=" + page + "|Read]]\n", "missing.pdf#page=" + page);
+			references.push(...(f.app.metadataCache.getFileCache(f.file)?.links ?? []));
+		}
+		f.app.metadataCache.getFileCache = () => ({ frontmatter: f.fm, links: references });
+		const prompt = vi.fn().mockResolvedValue("cancel");
+		expect((await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt)).status).toBe("updated");
+		expect(f.getBody()).not.toContain("missing.pdf");
+		expect(prompt).not.toHaveBeenCalled();
+		expect(statFile.mock.calls.filter(([p]) => p === "missing.pdf")).toHaveLength(2);
+	});
+
+	it.each(["shared link", "shared embed", "other non-empty link"])("preserves a short %s resolved to an attachment subfolder without creating a review", async (kind) => {
+		const f = fixture();
+		f.item.citekey = "old";
+		const shared = Object.assign(new TFile(), { path: "attachments/new.pdf", extension: "pdf" });
+		const other = Object.assign(new TFile(), { path: "attachments/other.pdf", extension: "pdf" });
+		const lookup = f.app.metadataCache.getFirstLinkpathDest;
+		f.app.metadataCache.getFirstLinkpathDest = (link, source) => link === "new.pdf" ? shared : link === "other.pdf" ? other : lookup(link, source);
+		f.app.vault.adapter.stat = async (p) => p === shared.path || p === other.path ? { type: "file", size: 4, mtime: 0, ctime: 0 } : null;
+		f.setBody("> [!info]- &nbsp;[**Zotero**](zotero://select/library/items/ABC)<!-- zotero-attachments:start --> | **[[attachments/new.pdf|PDF]]**<!-- zotero-attachments:end -->\n\nPersonal notes.\n");
+		const filename = kind === "other non-empty link" ? "other.pdf" : "new.pdf";
+		const original = kind === "shared embed" ? "![[" : "[[";
+		f.addBodyLink(original + filename + "#page=2|Read]]", filename + "#page=2");
+		if (kind === "shared embed") {
+			const cache = f.app.metadataCache.getFileCache(f.file);
+			f.app.metadataCache.getFileCache = () => ({ frontmatter: f.fm, embeds: cache?.links });
+		}
+		const before = f.getBody();
+		const prompt = vi.fn().mockResolvedValue("cancel");
+		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt);
+		expect(result.status).toBe("skipped");
+		expect(f.getBody()).toBe(before);
+		expect(prompt).not.toHaveBeenCalled();
+	});
+
+	it("keeps extra non-empty attachments for review even when both apps already link to the same file", async () => {
+		const f = fixture();
+		f.item.citekey = "old";
+		const folder = await setUpIdenticalAttachments(f);
+		await writeFile(path.join(folder, "old.pdf"), "different content");
+		f.setBody("> [!info]- &nbsp;[**Zotero**](zotero://select/library/items/ABC)<!-- zotero-attachments:start --> | **[[attachments/new.pdf|PDF]]** | **[[old.pdf|PDF]]**<!-- zotero-attachments:end -->\n");
+		const before = f.getBody();
+		const prompt = vi.fn().mockResolvedValue("cancel");
+		await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt);
+		expect(prompt.mock.calls[0][0]).toBe("Attachment links differ");
+		expect(f.getBody()).toBe(before);
+	});
+
+	it("preserves extra missing links when there is no verified shared attachment", async () => {
+		const f = fixture();
+		f.item.citekey = "old";
+		f.app.vault.adapter.stat = async (p) => p === "attachments/new.pdf" ? { type: "file", size: 4, mtime: 0, ctime: 0 } : null;
+		const before = f.getBody();
+		const prompt = vi.fn().mockResolvedValue("cancel");
+		await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt);
+		expect(prompt.mock.calls[0][0]).toBe("Attachment links differ");
+		expect(f.getBody()).toBe(before);
+	});
+
+	it("does not remove an extra target that gains content before the cleanup is applied", async () => {
+		const f = fixture();
+		f.item.citekey = "old";
+		let restored = false;
+		f.app.vault.adapter.stat = async (p) => p === "attachments/new.pdf" || restored ? { type: "file", size: 4, mtime: 0, ctime: 0 } : null;
+		f.setBody("> [!info]- &nbsp;[**Zotero**](zotero://select/library/items/ABC)<!-- zotero-attachments:start --> | **[[attachments/new.pdf|PDF]]** | **[[old.pdf|PDF]]**<!-- zotero-attachments:end -->\n");
+		const before = f.getBody();
+		const prompt = vi.fn().mockResolvedValue("cancel");
+		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { beforeApply: () => { restored = true; } });
+		expect(result.status).toBe("error");
+		expect(result.error).toContain("no longer missing or empty");
+		expect(f.getBody()).toBe(before);
+		expect(prompt).not.toHaveBeenCalled();
+	});
+
+	it("preserves external attachment links during missing-target cleanup", async () => {
+		const f = fixture();
+		f.item.citekey = "old";
+		f.app.vault.adapter.stat = async (p) => p === "attachments/new.pdf" ? { type: "file", size: 4, mtime: 0, ctime: 0 } : null;
+		f.setBody("> [!info]- &nbsp;[**Zotero**](zotero://select/library/items/ABC)<!-- zotero-attachments:start --> | **[[attachments/new.pdf|PDF]]** | **[[old.pdf|PDF]]**<!-- zotero-attachments:end -->\n");
+		f.addBodyLink("[External](https://example.com/paper.pdf)", "https://example.com/paper.pdf");
+		const prompt = vi.fn().mockResolvedValue("cancel");
+		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt);
+		expect(result.status).toBe("updated");
+		expect(f.getBody()).toContain("[External](https://example.com/paper.pdf)");
+		expect(f.getBody()).not.toContain("old.pdf");
+	});
+
 	it("does not claim links differ when reviewing only earlier Zotero changes", async () => {
 		const f = fixture();
 		f.item.citekey = "old";
@@ -803,54 +962,80 @@ describe("literature note reconciliation", () => {
 
 	it.each([
 		["missing", false], ["empty", false], ["missing", true], ["empty", true],
-	])("repairs a %s attachment link (markers: %s) using the only non-empty Zotero file", async (kind, marked) => {
-		const f = fixture();
-		f.item.citekey = "old";
-		const empty = Object.assign(new TFile(), { path: "attachments/old.pdf", extension: "pdf",
+	])(
+		"requires review instead of pairing a %s note link to a same-extension replacement (markers: %s)",
+		async (kind, marked) => {
+			const f = fixture();
+			f.item.citekey = "old";
+			f.item.attachments = [{
+				itemkey: "NEWATT",
+				isFile: true,
+				mode: "stored",
+				path: path.join(path.resolve("test-vault"), "attachments", "new.pdf"),
+			}];
+			const empty = Object.assign(new TFile(), { path: "attachments/old.pdf", extension: "pdf" });
+			const lookup = f.app.metadataCache.getFirstLinkpathDest;
+			f.app.metadataCache.getFirstLinkpathDest = (link, source) =>
+				link === "old.pdf" && kind === "empty" ? empty : lookup(link, source);
+			const adapter = f.app.vault.adapter as FileSystemAdapter;
+			adapter.getFullPath = (filePath) => filePath;
+			adapter.stat = async (filePath) => ({
+				type: "file", size: filePath === empty.path ? 0 : 25, mtime: 1, ctime: 1,
 			});
-		const lookup = f.app.metadataCache.getFirstLinkpathDest;
-		f.app.metadataCache.getFirstLinkpathDest = (link, source) =>
-			link === "old.pdf" && kind === "empty" ? empty : lookup(link, source);
-		f.app.vault.adapter.stat = async (filePath) => ({
-			type: "file", size: filePath === empty.path ? 0 : 25, mtime: 1, ctime: 1,
-		});
-		const content = `> [!info]- [**Zotero**]()${marked ? "<!-- zotero-attachments:start -->" : ""} | [[old.pdf|PDF]]${marked ? "<!-- zotero-attachments:end -->" : ""}\n\nPersonal notes.\n`;
-		f.setBody(content);
-		const prompt = vi.fn();
-		const prepared = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { prepareOnly: true });
-		expect(prepared.status).toBe("prepared");
-		expect(f.getBody()).toBe(content);
-		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { expectedContent: prepared.snapshot });
-		expect(result.status).toBe("updated");
-		expect(prompt).not.toHaveBeenCalled();
-		expect(f.getBody()).toContain("[[attachments/new.pdf|PDF]]");
-		expect(f.getBody()).not.toContain("[[old.pdf|PDF]]");
-		expect(f.getBody()).toContain("Personal notes.");
-	});
-
-	it.each(["rename", "zotero-change"])("repairs a broken link in the confirmed %s plan, ignoring a stray .md note with the link's name", async (kind) => {
-		const f = fixture();
-		f.fm.citekey = "new";
-		if (kind === "zotero-change") {
-			f.file.path = "lit/new.md";
-			f.item.zoteroChanges = { previousCitekey: "old", attachmentMoves: [] };
+			const content =
+				"> [!info]- [**Zotero**]()" +
+				(marked ? "<!-- zotero-attachments:start -->" : "") +
+				" | [[old.pdf|PDF]]" +
+				(marked ? "<!-- zotero-attachments:end -->" : "") +
+				"\n\nPersonal notes.\n";
+			f.setBody(content);
+			const prompt = vi.fn(
+				async (_title: string, message: string, _buttons: DecisionButton[], review?: AttachmentReviewRow[]): Promise<NoteDecision> => {
+					expect(review?.map((row) => row.kind)).toEqual(["note", "add"]);
+					expect(message).toContain("Unmatched links are not paired by filename or extension");
+					return "cancel";
+				}
+			);
+			const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt);
+			expect(result.status).toBe("skipped");
+			expect(prompt).toHaveBeenCalledOnce();
+			expect(f.getBody()).toBe(content);
+			expect(f.getBody()).toContain("Personal notes.");
 		}
-		const stray = Object.assign(new TFile(), { path: "lit/old.pdf.md", name: "old.pdf.md", basename: "old.pdf", extension: "md",
+	);
+
+	it.each(["rename", "zotero-change"])(
+		"requires attachment review in the confirmed %s plan",
+		async (kind) => {
+			const f = fixture();
+			f.fm.citekey = "new";
+			if (kind === "zotero-change") {
+				f.file.path = "lit/new.md";
+				f.item.zoteroChanges = { previousCitekey: "old", attachmentMoves: [] };
+			}
+			const stray = Object.assign(new TFile(), {
+				path: "lit/old.pdf.md", name: "old.pdf.md", basename: "old.pdf", extension: "md",
 			});
-		const lookup = f.app.metadataCache.getFirstLinkpathDest;
-		f.app.metadataCache.getFirstLinkpathDest = (link, source) => link === "old.pdf" ? stray : lookup(link, source);
-		f.app.vault.adapter.stat = async () => ({ type: "file", size: 25, mtime: 1, ctime: 1 });
-		f.setBody("> [!info]- [**Zotero**]() | **[[old.pdf|PDF]]**\n\nPersonal notes.\n");
-		const prompt = accept();
-		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt);
-		expect(result.status).toBe("updated");
-		expect(prompt).toHaveBeenCalledTimes(1);
-		expect(prompt.mock.calls[0][3]).toBeUndefined();
-		expect(prompt.mock.calls[0][1]).toContain("Replace 1 broken attachment link(s) with the Zotero attachment:\n- old.pdf → attachments/new.pdf");
-		expect(f.getBody()).toContain("[[attachments/new.pdf|PDF]]");
-		expect(f.getBody()).not.toContain("old.pdf");
-		expect(f.file.path).toBe("lit/new.md");
-	});
+			const lookup = f.app.metadataCache.getFirstLinkpathDest;
+			f.app.metadataCache.getFirstLinkpathDest = (link, source) =>
+				link === "old.pdf" ? stray : lookup(link, source);
+			f.app.vault.adapter.stat = async () => ({ type: "file", size: 25, mtime: 1, ctime: 1 });
+			const content = "> [!info]- [**Zotero**]() | **[[old.pdf|PDF]]**\n\nPersonal notes.\n";
+			f.setBody(content);
+			const prompt = vi.fn(
+				async (_title: string, _message: string, _buttons: DecisionButton[], review?: AttachmentReviewRow[]): Promise<NoteDecision> => {
+					expect(review?.some((row) => row.kind === "note")).toBe(true);
+					expect(review?.some((row) => row.kind === "add")).toBe(true);
+					return "cancel";
+				}
+			);
+			const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt);
+			expect(result.status).toBe("skipped");
+			expect(prompt).toHaveBeenCalledOnce();
+			expect(f.getBody()).toBe(content);
+			expect(f.file.path).toBe(kind === "zotero-change" ? "lit/new.md" : "lit/old.md");
+		}
+	);
 
 	it("does not replace a broken link with an empty Zotero file", async () => {
 		const f = fixture();
@@ -901,6 +1086,73 @@ describe("literature note reconciliation", () => {
 		]);
 	});
 
+	it.each(["marked", "unmarked", "verified-move", "canonical-rename", "changed-identity"])("automatically follows a Zotero citekey change with %s attachment links", async (kind) => {
+		const root = await mkdtemp(path.join(tmpdir(), "saver-key-change-"));
+		const folder = path.join(root, "attachments");
+		await mkdir(folder);
+		const attachmentPath = path.join(folder, "new.pdf");
+		await writeFile(attachmentPath, "paper");
+		try {
+			const f = fixture();
+			const adapter = f.app.vault.adapter as FileSystemAdapter;
+			adapter.getBasePath = () => root;
+			adapter.getFullPath = (p) => path.join(root, p);
+			adapter.stat = async (p) => {
+				try {
+					const info = await stat(path.join(root, p));
+					return { type: "file", size: info.size, mtime: info.mtimeMs, ctime: info.ctimeMs };
+				} catch (error) {
+					if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return null;
+					throw error;
+				}
+			};
+			Object.assign(f.item, {
+				automaticAttachments: true, libraryType: "user", citationKeyCheck: undefined,
+				linkedAttachmentBaseDirectory: folder, linkedAttachmentBaseDirectoryValidated: true,
+				attachments: [{ itemkey: "ATT1", isFile: true, mode: "linked", path: attachmentPath }],
+			});
+			const lookup = f.app.metadataCache.getFirstLinkpathDest;
+			f.app.metadataCache.getFirstLinkpathDest = (link, origin) => link === "new.pdf" ? lookup("attachments/new.pdf", origin) : lookup(link, origin);
+			const moved = kind === "verified-move" || kind === "canonical-rename";
+			const oldLink = kind === "canonical-rename" ? "attachments/old.pdf" : kind === "verified-move" ? "old.pdf" : "attachments/new.pdf";
+			if (kind === "verified-move") f.item.zoteroChanges = { previousCitekey: "old", attachmentMoves: [{ itemkey: "ATT1", from: path.join(folder, "old.pdf"), to: attachmentPath }] };
+			f.setBody("> [!info]- [**Zotero**]()" + (kind === "unmarked" ? "" : "<!-- zotero-attachments:start -->") + " | **[[" + oldLink + "|PDF]]**" + (kind === "unmarked" ? "" : "<!-- zotero-attachments:end -->") + "\n\nPersonal notes.\n");
+			f.addBodyLink((kind === "canonical-rename" ? "!" : "") + "[[" + (moved ? "old.pdf" : "new.pdf") + "#page=2|Read]]", (moved ? "old.pdf" : "new.pdf") + "#page=2");
+			const before = f.getBody();
+			const prompt = vi.fn().mockResolvedValue("cancel");
+			const prepared = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { prepareOnly: true });
+			expect(prepared.status).toBe("prepared");
+			expect(f.getBody()).toBe(before);
+			expect(f.fm.citekey).toBe("old");
+			const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { expectedContent: prepared.snapshot, ...(kind === "changed-identity" ? { beforeApply: async () => { f.fm.zotero_item_key = "OTHER"; } } : {}) });
+			if (kind === "changed-identity") {
+				expect(result.status).toBe("error");
+				expect(result.error).toContain("identity changed");
+				expect(f.getBody()).toBe(before);
+				expect(f.file.path).toBe("lit/old.md");
+				expect(f.fm.citekey).toBe("old");
+				expect(prompt).not.toHaveBeenCalled();
+				return;
+			}
+			expect(result.status).toBe("updated");
+			expect(prompt).not.toHaveBeenCalled();
+			expect(f.file.path).toBe("lit/new.md");
+			expect(f.fm.citekey).toBe("new");
+			expect(f.fm.title).toBe("Old title");
+			expect(f.fm.tags).toEqual(["personal"]);
+			expect(f.getBody()).toContain("**[[attachments/new.pdf|PDF]]**");
+			expect(f.getBody()).toContain((kind === "canonical-rename" ? "!" : "") + (moved ? "[[attachments/new.pdf#page=2|Read]]" : "[[new.pdf#page=2|Read]]"));
+			expect(f.getBody()).toContain("Personal notes.");
+			f.app.metadataCache.getFileCache = () => ({ frontmatter: f.fm, links: [] });
+			expect((await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt)).status).toBe("skipped");
+			expect(prompt).not.toHaveBeenCalled();
+		} finally {
+			await unlink(attachmentPath);
+			await rmdir(folder);
+			await rmdir(root);
+		}
+	});
+
 	it("updates key and attachment links without changing personal content or metadata", async () => {
 		const f = fixture();
 		const confirm = accept();
@@ -923,6 +1175,9 @@ describe("literature note reconciliation", () => {
 		f.fm.zotero_collections = ["old_collection"];
 		Object.assign(f.item, { citekey: "old", automaticAttachments: true, libraryType: "user", attachments: [], collections: ["Bike"],
 			linkedAttachmentBaseDirectory: path.resolve("test-vault", "attachments"), linkedAttachmentBaseDirectoryValidated: true });
+		f.setBody(
+			"> [!info]- &nbsp;[**Zotero**](zotero://select/library/items/ABC)<!-- zotero-attachments:start --><!-- zotero-attachments:end -->\n\nPersonal notes.\n"
+		);
 		const before = f.getBody();
 		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", accept(), {
 			reconcileCollections: true,

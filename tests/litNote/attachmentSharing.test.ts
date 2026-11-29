@@ -45,6 +45,76 @@ describe("duplicate attachment sharing checks", () => {
 		await expect(assertAttachmentsUnshared(f.app, f.current.path, f.pairs, [f.survivorPath])).resolves.toBeUndefined();
 	});
 
+	it.each(["resolved index", "note links", "note property"])("ignores missing indexed targets in %s without treating them as shared files", async (surface) => {
+		const f = fixture();
+		const missing = Object.assign(new TFile(), { path: "attachments/missing.pdf" });
+		const lookup = f.app.vault.getAbstractFileByPath;
+		f.app.vault.getAbstractFileByPath = (p: string) => p === missing.path ? missing : lookup(p);
+		f.app.metadataCache.getFirstLinkpathDest = () => missing;
+		if (surface === "resolved index") f.metadataCache.resolvedLinks[f.other.path] = { [missing.path]: 1 };
+		if (surface === "note links") f.metadataCache.getFileCache.mockImplementation((file) => file === f.other ? { embeds: [{ link: missing.path }] } : {});
+		if (surface === "note property") f.metadataCache.getFileCache.mockImplementation((file) => file === f.current ? { frontmatterLinks: [{ link: missing.path }] } : {});
+		mocks.stat.mockImplementation(async (p: string) => {
+			if (p.endsWith("missing.pdf")) throw Object.assign(new Error("Missing target"), { code: "ENOENT" });
+			return { dev: 1, ino: p === f.oldPath ? 1 : 2, isFile: () => true };
+		});
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			await expect(assertAttachmentsUnshared(f.app, f.current.path, f.pairs, [f.survivorPath])).resolves.toBeUndefined();
+			expect(warn).toHaveBeenCalledWith("Ignoring a missing indexed link target during duplicate attachment checks:", expect.stringContaining("missing.pdf"));
+		} finally { warn.mockRestore(); }
+	});
+
+	it.each(["duplicate", "survivor", "Zotero attachment", "permission error"])("still blocks consolidation for a missing required file or %s", async (kind) => {
+		const f = fixture();
+		const missing = Object.assign(new TFile(), { path: "attachments/missing.pdf" });
+		const lookup = f.app.vault.getAbstractFileByPath;
+		f.app.vault.getAbstractFileByPath = (p: string) => p === missing.path ? missing : lookup(p);
+		f.metadataCache.resolvedLinks[f.other.path] = { [missing.path]: 1 };
+		const failedPath = kind === "duplicate" ? f.oldPath : kind === "survivor" ? f.survivorPath : path.join(path.dirname(f.oldPath), "missing.pdf");
+		const error = Object.assign(new Error("File check failed"), { code: kind === "permission error" ? "EACCES" : "ENOENT" });
+		mocks.stat.mockImplementation(async (p: string) => {
+			if (p === failedPath) throw error;
+			return { dev: 1, ino: p === f.oldPath ? 1 : 2, isFile: () => true };
+		});
+		await expect(assertAttachmentsUnshared(f.app, f.current.path, f.pairs, kind === "Zotero attachment" ? [f.survivorPath, failedPath] : [f.survivorPath])).rejects.toBe(error);
+	});
+
+	it("scans cached references once for multiple duplicates and checks each missing target once", async () => {
+		const f = fixture();
+		const missing = Object.assign(new TFile(), { path: "attachments/missing.pdf" });
+		const lookup = f.app.vault.getAbstractFileByPath;
+		f.app.vault.getAbstractFileByPath = (p) => p === missing.path ? missing : lookup(p);
+		f.app.metadataCache.getFirstLinkpathDest = vi.fn(() => missing);
+		f.metadataCache.getFileCache.mockImplementation((file) => file === f.other ? { links: [{ link: missing.path }, { link: missing.path }] } : {});
+		f.metadataCache.resolvedLinks[f.other.path] = { [missing.path]: 2 };
+		const second = { note: { ...f.pairs[0].note, path: "attachments/second.pdf" }, zotero: { ...f.pairs[0].zotero, path: "attachments/second-new.pdf" } };
+		f.pairs.push(second);
+		const root = path.dirname(f.oldPath);
+		const secondPath = path.join(root, "second.pdf");
+		const secondSurvivor = path.join(root, "second-new.pdf");
+		mocks.stat.mockImplementation(async (p: string) => {
+			if (p.endsWith("missing.pdf")) throw Object.assign(new Error("Missing target"), { code: "ENOENT" });
+			return { dev: 1, ino: p === f.oldPath ? 1 : p === f.survivorPath ? 2 : p === secondPath ? 3 : 4, isFile: () => true };
+		});
+		const files = vi.spyOn(f.app.vault, "getMarkdownFiles");
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			await expect(assertAttachmentsUnshared(f.app, f.current.path, f.pairs, [f.survivorPath, secondSurvivor])).resolves.toBeUndefined();
+			expect(files).toHaveBeenCalledTimes(1);
+			expect(f.metadataCache.getFileCache.mock.calls.filter(([file]) => file === f.other)).toHaveLength(1);
+			expect(f.app.metadataCache.getFirstLinkpathDest).toHaveBeenCalledTimes(1);
+			expect(mocks.stat.mock.calls.filter(([p]) => p.endsWith("missing.pdf"))).toHaveLength(1);
+			expect(warn).toHaveBeenCalledTimes(1);
+			mocks.stat.mockImplementation(async (p: string) => ({
+				dev: 1, ino: p.endsWith("missing.pdf") || p === secondPath ? 3 : p === f.oldPath ? 1 : p === f.survivorPath ? 2 : 4, isFile: () => true,
+			}));
+			await expect(assertAttachmentsUnshared(f.app, f.current.path, f.pairs, [f.survivorPath, secondSurvivor]))
+				.rejects.toThrow(f.other.path + " also links to " + second.note.path);
+
+		} finally { warn.mockRestore(); }
+	});
+
 	it("blocks a duplicate linked by another note, including a filesystem alias", async () => {
 		const f = fixture();
 		const alias = Object.assign(new TFile(), { path: "attachments/alias.pdf" });

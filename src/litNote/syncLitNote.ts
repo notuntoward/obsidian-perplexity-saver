@@ -1,6 +1,6 @@
 import path from "path";
 import { App, FileSystemAdapter, normalizePath, Notice, parseLinktext, TFile } from "obsidian";
-import type { ReferenceCache } from "obsidian";
+import type { ReferenceCache, Stat } from "obsidian";
 import { buildAliases, buildAttachmentLinks, buildLitNoteFrontmatter } from "./buildLitNote";
 import type { AttachmentProblem } from "./buildLitNote";
 import { findIdenticalAttachments } from "./attachmentIdentity";
@@ -134,22 +134,6 @@ function relativeVaultAttachmentLinks(app: App, line: string): string {
 	return line;
 }
 
-async function retainLiveNoteLinks(app: App, notePath: string, previous: string[], incoming: string[]): Promise<string[]> {
-	const retained: string[] = [];
-	for (const link of previous) {
-		const target = attachmentLinkPath(link);
-		const resolved = target ? attachmentLinkDestination(app, target, notePath) : null;
-		const info = resolved instanceof TFile ? await app.vault.adapter.stat(resolved.path) : null;
-		if (!info || info.type !== "file" || info.size === 0) {
-			const ext = linkExtension(link);
-			const alternatives = incoming.filter((candidate) => ext && linkExtension(candidate) === ext);
-			if (alternatives.length === 1) continue;
-		}
-		retained.push(link);
-	}
-	return retained;
-}
-
 const LABEL_EXTENSIONS: Record<string, string> = {
 	PDF: ".pdf", HTM: ".html", DOC: ".docx", PPT: ".pptx", EPUB: ".epub", TXT: ".txt",
 };
@@ -235,25 +219,26 @@ export async function syncLitNote(
 		);
 	}
 
-	const matchingKey = getLitNoteFiles(app, settings.litNotesFolder).filter((file) => {
-		const fm = app.metadataCache.getFileCache(file)?.frontmatter;
-		return !!fm && fm.zotero_item_key === item.itemkey;
-	});
 	let candidates = matchingLitNotes(
 		app,
 		settings.litNotesFolder,
 		item as { itemkey: string; libraryURI: string }
 	);
 	let reassociating = false;
-	if (!candidates.length && mode === "metadata" && matchingKey.length === 1) {
-		candidates = matchingKey;
-		reassociating = true;
-	}
-	if (!candidates.length && mode === "metadata" && matchingKey.length > 1) {
-		return failure(
-			"Multiple notes have this Zotero item key",
-			`More than one literature note has this Zotero item key:\n${matchingKey.map((note) => `- ${note.path}`).join("\n")}\n\nCheck the notes' Zotero identities before retrying. No association was changed.`
-		);
+	if (!candidates.length && mode === "metadata") {
+		const matchingKey = getLitNoteFiles(app, settings.litNotesFolder).filter((file) => {
+			const fm = app.metadataCache.getFileCache(file)?.frontmatter;
+			return !!fm && fm.zotero_item_key === item.itemkey;
+		});
+		if (matchingKey.length === 1) {
+			candidates = matchingKey;
+			reassociating = true;
+		} else if (matchingKey.length > 1) {
+			return failure(
+				"Multiple notes have this Zotero item key",
+				`More than one literature note has this Zotero item key:\n${matchingKey.map((note) => `- ${note.path}`).join("\n")}\n\nCheck the notes' Zotero identities before retrying. No association was changed.`
+			);
+		}
 	}
 	if (!candidates.length) return result("missing");
 	if (candidates.length !== 1) {
@@ -388,11 +373,14 @@ export async function syncLitNote(
 					item.collections === undefined ? [] : generated.zotero_collections ?? [];
 			}
 		});
+	const automaticReconciliation = Boolean(item.automaticAttachments && mode === "auto" && !legacy && !reassociating);
+	const automaticCitekeyChange = automaticReconciliation && Boolean(noteKey) && noteKey !== citekey;
 	const filenameMatchesZotero = file.path === target && !legacy && !reassociating;
 	if (
 		noteKey &&
 		noteKey !== citekey &&
 		filenameMatchesZotero &&
+		!automaticCitekeyChange &&
 		mode === "auto" &&
 		!item.zoteroChanges &&
 		!collectionChanged &&
@@ -429,7 +417,7 @@ export async function syncLitNote(
 			);
 		}
 	}
-	if (noteKey && noteKey !== citekey && !filenameMatchesZotero) {
+	if (noteKey && noteKey !== citekey && !filenameMatchesZotero && !automaticCitekeyChange) {
 		const check = item.citationKeyCheck;
 		// Background rechecks omit Zotero's key check; queue the decision itself instead of an error.
 		if (!check)
@@ -532,14 +520,7 @@ export async function syncLitNote(
 			`Cannot rename note: ${target} already exists. Check the existing note and resolve the filename conflict before retrying.`,
 			`${target}\n\nResolve the filename conflict, then retry.`
 		);
-	const automaticAttachments =
-		item.automaticAttachments &&
-		mode === "auto" &&
-		!legacy &&
-		!reassociating &&
-		!item.zoteroChanges &&
-		noteKey === citekey &&
-		file.path === target;
+	const automaticAttachments = automaticReconciliation;
 	const automaticAttachmentError = (message: string): SyncResult => {
 		console.error("Automatic Zotero attachment reconciliation failed", message);
 		return result("attachment-error", message);
@@ -585,7 +566,7 @@ export async function syncLitNote(
 			);
 			const attachmentMove = await buildAutomaticAttachmentMoveCandidate(
 				item,
-				links,
+				automaticCitekeyChange ? [] : links,
 				vaultRoot
 			);
 			if (attachmentMove)
@@ -695,82 +676,71 @@ export async function syncLitNote(
 		zoteroOnlyLinks.splice(index, 1);
 		return false;
 	});
-	const repairedLinks: Array<{ note: string; zotero: string }> = [];
-	// A rename or Zotero citation-key change is confirmed in the same prompt, so the repair joins that plan.
-	if (mode === "auto" && !legacy && !reassociating && noteKey === citekey) {
-		try {
-			for (const link of noteOnlyLinks) {
-				const ext = linkExtension(link);
-				if (
-					!ext ||
-					noteOnlyLinks.filter((other) => linkExtension(other) === ext).length !== 1
-				)
-					continue;
-				const candidates = zoteroOnlyLinks.filter((other) => linkExtension(other) === ext);
-				if (candidates.length !== 1) continue;
-				const noteFile = resolveAttachment(link, file.path);
-				const zoteroFile = resolveAttachment(candidates[0], target);
-				if (!zoteroFile) continue;
-				const [noteStat, zoteroStat] = await Promise.all([
-					noteFile ? app.vault.adapter.stat(noteFile.path) : Promise.resolve(null),
-					app.vault.adapter.stat(zoteroFile.path),
-				]);
-				if (
-					(!noteFile || (noteStat?.type === "file" && noteStat.size === 0)) &&
-					zoteroStat?.type === "file" &&
-					zoteroStat.size > 0
-				) {
-					repairedLinks.push({ note: link, zotero: candidates[0] });
-				}
-			}
-		} catch (error) {
-			if (automaticAttachments)
-				return automaticAttachmentError(
-					error instanceof Error ? error.message : String(error)
-				);
-			return failure(
-				"Attachment files could not be checked",
-				`Could not check attachment files: ${error instanceof Error ? error.message : String(error)}. Check the files and their permissions, then retry.`
-			);
+	const obsoleteTargets = new Map<string, string>();
+	const sharedAttachments = new Set<string>();
+	const checkedTargets = new Map<string, Stat | null>();
+	const checkTarget = async (targetPath: string): Promise<Stat | null> => {
+		const cached = checkedTargets.get(targetPath);
+		if (cached !== undefined) return cached;
+		const info = await app.vault.adapter.stat(targetPath);
+		checkedTargets.set(targetPath, info);
+		return info;
+	};
+	try {
+		for (const link of oldLinks) {
+			const resolved = resolveAttachment(link, file.path);
+			if (!resolved || !attachmentLinks.some((other) => resolveAttachment(other, target)?.path === resolved.path)) continue;
+			const info = await checkTarget(resolved.path);
+			if (info?.type === "file" && info.size > 0) sharedAttachments.add(resolved.path);
 		}
+		if (sharedAttachments.size) {
+			const cached = app.metadataCache.getFileCache(file);
+			const links = new Set([
+				...noteOnlyLinks.map((link) => attachmentLinkPath(link)),
+				...[...(cached?.links ?? []), ...(cached?.embeds ?? [])].map((reference) => parseLinktext(reference.link).path),
+			]);
+			for (const linkPath of links) {
+				if (!linkPath || /^https?:/i.test(linkPath) || !/\.(?:pdf|html|docx|pptx|epub|txt)$/i.test(parseLinktext(linkPath).path)) continue;
+				const resolved = attachmentLinkDestination(app, linkPath, file.path);
+				if (resolved && sharedAttachments.has(resolved.path)) continue;
+				const candidatePath = resolved?.path ?? parseLinktext(linkPath).path;
+				const info = await checkTarget(candidatePath);
+				if (!info || (info.type === "file" && info.size === 0)) obsoleteTargets.set(parseLinktext(linkPath).path, candidatePath);
+			}
+		}
+	} catch (error) {
+		return failure("Attachment link targets could not be checked", error instanceof Error ? error.message : String(error));
 	}
-	const unmatchedNoteLinks = subtractLinks(
-		noteOnlyLinks,
-		repairedLinks.map((entry) => entry.note)
-	);
-	const unmatchedZoteroLinks = subtractLinks(
-		zoteroOnlyLinks,
-		repairedLinks.map((entry) => entry.zotero)
-	);
-	if (automaticAttachments) {
-		let updatedHeader = oldHeader;
+	const obsoleteLinks = noteOnlyLinks.filter((link) => {
+		const linkPath = attachmentLinkPath(link);
+		return linkPath !== undefined && obsoleteTargets.has(parseLinktext(linkPath).path);
+	});
+	const verifyObsoleteTargets = async (): Promise<void> => {
+		if (!obsoleteTargets.size) return;
+		for (const sharedPath of sharedAttachments) {
+			const info = await app.vault.adapter.stat(sharedPath);
+			if (!info || info.type !== "file" || info.size === 0) throw new Error("The shared Zotero attachment changed before broken links could be removed; retry.");
+		}
+		for (const candidatePath of new Set(obsoleteTargets.values())) {
+			const info = await app.vault.adapter.stat(candidatePath);
+			if (info && (info.type !== "file" || info.size > 0)) throw new Error("An extra attachment target is no longer missing or empty; its link was not removed. Retry.");
+		}
+	};
+	const unmatchedNoteLinks = automaticCitekeyChange ? [] : noteOnlyLinks;
+	const unmatchedZoteroLinks = automaticCitekeyChange ? [] : zoteroOnlyLinks;
+	if (automaticAttachments && !automaticCitekeyChange && !obsoleteTargets.size && !unmatchedNoteLinks.length && !unmatchedZoteroLinks.length) {
+		const updatedHeader = relativeHeader;
+		if (updatedHeader === oldHeader && !collectionChanged && !missingZoteroLists)
+			return result("skipped");
+		if (options.prepareOnly)
+			return {
+				status: "prepared",
+				citekey,
+				snapshot: content,
+				notePath: file.path,
+				identicalAttachments: [],
+			};
 		try {
-			const links = [
-				...(await retainLiveNoteLinks(
-					app,
-					file.path,
-					subtractLinks(
-						oldLinks,
-						repairedLinks.map((entry) => entry.note)
-					),
-					unmatchedZoteroLinks
-				)),
-				...unmatchedZoteroLinks,
-				...repairedLinks.map((entry) => entry.zotero),
-			];
-			updatedHeader =
-				unmatchedZoteroLinks.length || repairedLinks.length
-					? managedHeader(relativeHeader, links, true)
-					: relativeHeader;
-			if (updatedHeader === oldHeader && !collectionChanged && !missingZoteroLists) return result("skipped");
-			if (options.prepareOnly)
-				return {
-					status: "prepared",
-					citekey,
-					snapshot: content,
-					notePath: file.path,
-					identicalAttachments: [],
-				};
 			await options.beforeApply?.();
 			if (updatedHeader !== oldHeader) {
 				await app.vault.process(file, (current) => {
@@ -801,7 +771,7 @@ export async function syncLitNote(
 	}
 	const noteOnlyFiles = [
 		...new Map(
-			unmatchedNoteLinks.flatMap((link) => {
+			subtractLinks(unmatchedNoteLinks, obsoleteLinks).flatMap((link) => {
 				const candidate = resolveAttachment(link, file.path);
 				return candidate ? [[candidate.path, candidate] as const] : [];
 			})
@@ -850,7 +820,7 @@ export async function syncLitNote(
 	const identicalZoteroPaths = new Set(identicalAttachments.map((pair) => pair.zotero.path));
 	const automaticRemoved = unmatchedNoteLinks.filter((link) => {
 		const candidate = resolveAttachment(link, file.path);
-		return candidate && identicalNotePaths.has(candidate.path);
+		return obsoleteLinks.includes(link) || (candidate && identicalNotePaths.has(candidate.path));
 	});
 	const removedLinks = subtractLinks(unmatchedNoteLinks, automaticRemoved);
 	const addedLinks = unmatchedZoteroLinks.filter((link) => {
@@ -911,11 +881,68 @@ export async function syncLitNote(
 		existing: TFile | null;
 	}> = [];
 	for (const reference of outsideAttachments) {
-		const { path } = parseLinktext(reference.link);
-		const existing = attachmentLinkDestination(app, path, file.path);
+		const { path: linkPath } = parseLinktext(reference.link);
+		const existing = attachmentLinkDestination(app, linkPath, file.path);
+		if (automaticCitekeyChange) {
+			const owned = oldLinks.some((link) => {
+				const oldPath = attachmentLinkPath(link);
+				if (oldPath === undefined) return false;
+				const headerPath = parseLinktext(oldPath).path;
+				return headerPath === linkPath || (existing && attachmentLinkDestination(app, headerPath, file.path)?.path === existing.path) || (!existing && !linkPath.includes("/") && path.basename(headerPath) === linkPath);
+			});
+			if (!owned || (existing && attachmentFiles.some((candidate) => candidate.path === existing.path))) continue;
+			const adapter = app.vault.adapter;
+			if (!(adapter instanceof FileSystemAdapter)) return failure("Attachment rename could not be checked", "Automatic citation-key attachment updates require a desktop vault.");
+			const candidates = zoteroFiles.filter((candidate) => {
+				const attachment = attachmentItem.attachments?.find((entry) => entry.path && path.relative(entry.path, adapter.getFullPath(candidate.path)) === "");
+				return attachment?.itemkey && item.zoteroChanges?.attachmentMoves.some((move) => {
+					if (move.itemkey !== attachment.itemkey || !attachment.path || path.relative(move.to, attachment.path) !== "") return false;
+					if (existing) return path.relative(move.from, adapter.getFullPath(existing.path)) === "";
+					const previous = normalizePath(path.relative(adapter.getBasePath(), move.from));
+					return linkPath === previous || (!linkPath.includes("/") && linkPath === path.basename(move.from));
+				});
+			});
+			if (!candidates.length && !existing && path.parse(path.basename(linkPath)).name === noteKey) {
+				const renamed = citekey + path.extname(linkPath);
+				const renamedFiles = zoteroFiles.filter((candidate) => path.basename(candidate.path) === renamed);
+				if (renamedFiles.length === 1) {
+					const previousPath = linkPath.includes("/") ? linkPath : normalizePath(path.join(path.dirname(renamedFiles[0].path), linkPath));
+					let info: Stat | null;
+					try {
+						info = await adapter.stat(previousPath);
+					} catch (error) {
+						return failure("Citation-key attachment target could not be checked", error instanceof Error ? error.message : String(error));
+					}
+					if (!info || (info.type === "file" && info.size === 0)) {
+						candidates.push(renamedFiles[0]);
+						obsoleteTargets.set(linkPath, previousPath);
+					}
+				} else candidates.push(...renamedFiles);
+			}
+			if (candidates.length > 1) return failure("Attachment rename is ambiguous", "Automatic citation-key attachment update is ambiguous; no note changes were made.");
+			const replacementFile = candidates[0];
+			if (!replacementFile) {
+				if (existing) continue;
+				return failure("Attachment rename could not be verified", "A missing note attachment cannot be matched to a current Zotero attachment by item key or its generated citation-key filename. No note changes were made.");
+			}
+			const start = reference.position.start.offset;
+			const end = reference.position.end.offset;
+			if (content.slice(start, end) !== reference.original) return failure("Obsidian link index is out of date", "Obsidian's link index is out of date; retry after the note is indexed.");
+			const { subpath } = parseLinktext(reference.link);
+			const replacement = app.fileManager.generateMarkdownLink(replacementFile, target, subpath, reference.displayText);
+			(reference.position.start.line === headerLine ? headerEdits : bodyEdits).push({ start, end, original: reference.original, replacement: reference.original.startsWith("!") ? "!" + replacement : replacement });
+			continue;
+		}
+		if (obsoleteTargets.has(linkPath)) {
+			const start = reference.position.start.offset;
+			const end = reference.position.end.offset;
+			if (content.slice(start, end) !== reference.original) return failure("Obsidian link index is out of date", "Obsidian's link index is out of date; retry after the note is indexed.");
+			(reference.position.start.line === headerLine ? headerEdits : bodyEdits).push({ start, end, original: reference.original, replacement: "" });
+			continue;
+		}
 		if (existing && attachmentFiles.some((candidate) => candidate.path === existing.path))
 			continue;
-		if (existing ? !noteOnlyPaths.has(existing.path) : !noteOnlyLinkPaths.has(path)) continue;
+		if (existing ? !noteOnlyPaths.has(existing.path) : !noteOnlyLinkPaths.has(linkPath)) continue;
 		const identical =
 			existing && identicalAttachments.find((pair) => pair.note.path === existing.path);
 		const survivor =
@@ -948,15 +975,12 @@ export async function syncLitNote(
 		}
 		const eligible = attachmentFiles.filter(
 			(candidate) =>
-				candidate.extension.toLowerCase() === path.split(".").pop()?.toLowerCase()
+				candidate.extension.toLowerCase() === linkPath.split(".").pop()?.toLowerCase()
 		);
 		bodyChoices.push({ reference, eligible, existing });
 	}
 	const selectedAdditions: string[] = [];
-	const removedSelected: string[] = [
-		...automaticRemoved,
-		...repairedLinks.map((entry) => entry.note),
-	];
+	const removedSelected: string[] = [...automaticRemoved];
 	const reviewFile = (
 		link: string,
 		sourcePath: string,
@@ -1040,7 +1064,7 @@ export async function syncLitNote(
 				})),
 			],
 		})),
-		...(item.zoteroChanges?.attachmentMoves ?? []).map((move): AttachmentReviewRow => ({
+		...(automaticAttachments ? [] : item.zoteroChanges?.attachmentMoves ?? []).map((move): AttachmentReviewRow => ({
 			kind: "zotero",
 			label: `Changed with your Zotero citation key (attachment item key ${move.itemkey}): ${move.from} → ${move.to}`,
 			options: [{ label: "Changed in Zotero", value: "changed" }],
@@ -1057,6 +1081,10 @@ export async function syncLitNote(
 				? `The citation-key change you just made in Zotero was ${item.zoteroChanges.previousCitekey} → ${citekey}.${item.zoteroChanges.attachmentMoves.length ? ` Zotero also moved or renamed ${item.zoteroChanges.attachmentMoves.length} verified attachment file(s).` : ""}`
 				: "";
 			const differences = removedLinks.length || addedLinks.length || bodyChoices.length;
+			const attachmentIdentityNotice =
+				removedLinks.length || addedLinks.length
+					? "Unmatched links are not paired by filename or extension; review before changing them."
+					: "";
 			const duplicateNotice = identicalAttachments.some(
 				(pair) => pair.note.path !== pair.zotero.path
 			)
@@ -1083,6 +1111,7 @@ export async function syncLitNote(
 						? "Choose which links to keep, remove, add, or change below."
 						: "Review the Zotero changes below.",
 					zoteroChanges,
+					attachmentIdentityNotice,
 					duplicateNotice,
 					cancelNote,
 				]
@@ -1200,7 +1229,6 @@ export async function syncLitNote(
 		!removedLinks.length &&
 		!addedLinks.length &&
 		!automaticRemoved.length &&
-		!repairedLinks.length &&
 		!bodyEdits.length &&
 		!headerEdits.length &&
 		!keptLinks.length &&
@@ -1289,13 +1317,9 @@ export async function syncLitNote(
 		descriptions.unshift(
 			`Filename: ${file.path} → ${target}. ${backlinkWarning(app, file.path)}`
 		);
-	if (repairedLinks.length)
+	if (removedSelected.length)
 		descriptions.push(
-			`Replace ${repairedLinks.length} broken attachment link(s) with the Zotero attachment:\n${repairedLinks.map((entry) => `- ${attachmentLinkPath(entry.note) ?? entry.note} → ${attachmentLinkPath(entry.zotero) ?? entry.zotero}`).join("\n")}`
-		);
-	if (removedSelected.length > repairedLinks.length)
-		descriptions.push(
-			`Remove ${removedSelected.length - repairedLinks.length} attachment link(s) from the Obsidian note.`
+			`Remove ${removedSelected.length} attachment link(s) from the Obsidian note.`
 		);
 	if (identicalAttachments.length) {
 		descriptions.push(
@@ -1363,10 +1387,8 @@ export async function syncLitNote(
 	if (
 		legacy ||
 		mode === "metadata" ||
-		(!oldHeader.includes(START) && !repairedLinks.length) ||
-		file.path !== target ||
+		(!automaticCitekeyChange && (!oldHeader.includes(START) || file.path !== target || item.zoteroChanges)) ||
 		review.length ||
-		item.zoteroChanges ||
 		duplicateFiles
 	) {
 		const zoteroChanges = item.zoteroChanges
@@ -1449,6 +1471,13 @@ export async function syncLitNote(
 	}
 	await options.beforeApply?.();
 	try {
+		if (automaticCitekeyChange) {
+			const current = app.metadataCache.getFileCache(file)?.frontmatter;
+			if (!current || ["citekey", "zotero_item_key", "zotero_library_uri"].some((key) => value(current[key]) !== originalValues[key])) {
+				throw new Error("The note's identity changed before the automatic citation-key update; no note changes were made. Retry.");
+			}
+		}
+		await verifyObsoleteTargets();
 		if (oldHeader !== newHeader || bodyEdits.length) {
 			await app.vault.process(file, (current) => {
 				if (current !== content)
@@ -1801,12 +1830,7 @@ export async function finishAttachmentMove(
 				);
 
 	const priorLinks = candidate.automatic
-		? await retainLiveNoteLinks(
-				app,
-				file.path,
-				existingAttachmentLinks(relativeVaultAttachmentLinks(app, oldHeader)),
-				links
-			)
+		? existingAttachmentLinks(relativeVaultAttachmentLinks(app, oldHeader))
 		: [];
 	const newHeader = managedHeader(
 		oldHeader,

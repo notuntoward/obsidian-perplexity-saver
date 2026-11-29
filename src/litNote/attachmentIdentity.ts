@@ -2,7 +2,7 @@ import { createHash } from "crypto";
 import { open, stat } from "fs/promises";
 import type { FileHandle } from "fs/promises";
 import { FileSystemAdapter } from "obsidian";
-import type { App, TFile } from "obsidian";
+import type { App, Stat, TFile } from "obsidian";
 
 export interface AttachmentSnapshot {
 	path: string;
@@ -26,17 +26,12 @@ async function readChunk(handle: FileHandle, buffer: Buffer, length: number, pos
 	}
 }
 
-async function compareFiles(app: App, note: TFile, zotero: TFile): Promise<IdenticalAttachment | null> {
+async function compareFiles(app: App, note: TFile, zotero: TFile, before: readonly [Stat, Stat]): Promise<IdenticalAttachment | null> {
 	const adapter = app.vault.adapter;
 	if (!(adapter instanceof FileSystemAdapter)) throw new Error("Attachment comparison requires a desktop vault.");
 	const files = [note, zotero] as const;
 	const paths = files.map((file) => adapter.getFullPath(file.path));
-	const before = await Promise.all(files.map((file) => adapter.stat(file.path)));
-	if (before.some((entry) => !entry || entry.type !== "file")) {
-		throw new Error("An attachment is unavailable for comparison.");
-	}
-	const noteStat = before[0]!;
-	const zoteroStat = before[1]!;
+	const [noteStat, zoteroStat] = before;
 	if (noteStat.size !== zoteroStat.size) return null;
 	const first = await open(paths[0], "r");
 	try {
@@ -60,7 +55,7 @@ async function compareFiles(app: App, note: TFile, zotero: TFile): Promise<Ident
 			const handleAfter = await Promise.all(handles.map((handle) => handle.stat()));
 			const pathAfter = await Promise.all(paths.map((filePath) => stat(filePath)));
 			for (let index = 0; index < files.length; index++) {
-				const a = before[index]!;
+				const a = before[index];
 				const b = after[index];
 				const h = handleBefore[index];
 				const h2 = handleAfter[index];
@@ -91,10 +86,23 @@ export async function findIdenticalAttachments(
 	zoteroFiles: TFile[]
 ): Promise<IdenticalAttachment[]> {
 	const zotero = [...zoteroFiles].sort((a, b) => a.path.localeCompare(b.path));
+	const stats = new Map<string, Promise<Stat>>();
+	const fileStat = (file: TFile): Promise<Stat> => {
+		let checked = stats.get(file.path);
+		if (!checked) {
+			checked = app.vault.adapter.stat(file.path).then((info) => {
+				if (!info || info.type !== "file") throw new Error("An attachment is unavailable for byte comparison.");
+				return info;
+			});
+			stats.set(file.path, checked);
+		}
+		return checked;
+	};
 	const matches: IdenticalAttachment[] = [];
 	for (const file of noteFiles) {
 		for (const candidate of zotero) {
-			const match = await compareFiles(app, file, candidate);
+			const before = await Promise.all([fileStat(file), fileStat(candidate)]);
+			const match = await compareFiles(app, file, candidate, before);
 			if (match) {
 				matches.push(match);
 				break;

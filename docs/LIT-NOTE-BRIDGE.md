@@ -57,14 +57,47 @@ server in `src/litNote/litNoteServer.ts` (`127.0.0.1:27124`).
 - `{ action: "cleanup-obs-lit-note-tag" }` removes only the normalized old `obslitnote` value from note `zotero_tags`, returning counts and per-file errors.
 - `GET /lit-note-identities` returns indexed item keys, Obsidian note paths,
   library identities, and citation keys for reconciliation.
-- When citation keys differ, the companion sends `citationKeyCheck` for the
-  Obsidian citation key, including matching Zotero items in accessible libraries.
-  The server requires this check before presenting a choice and includes it in
-  the plan snapshot. The companion rechecks it immediately before changing Zotero.
-- The payload includes the Zotero library name and attachment item keys. After a
-  citekey change in Zotero, `zoteroChanges` records the previous citekey and
-  only attachment path changes verified by the same attachment item key. The
-  review and its selections are revalidated with the one-use plan.
+- Automatic sync (`automaticAttachments: true`) follows Zotero's current citekey
+  for a uniquely associated library/item: update the note citekey, filename,
+  and managed attachment links without key-choice, rename, or marker-adoption
+  reviews. Personal content and metadata remain unchanged. Preparation is
+  read-only; the one-use plan and interrupted recovery revalidate before writing.
+  Occupied note destinations and changed or ambiguous identities still block updates.
+  In-session rescans preserve unrelated reviews and skip resending unchanged inputs.
+  A successfully applied automatic plan removes only its now-resolved review;
+  interrupted operations and unrelated pending reviews remain protected.
+- Manual citation-key choices require `citationKeyCheck` for the Obsidian key,
+  including matching Zotero items in accessible libraries. The check is included
+  in the plan snapshot and rechecked immediately before changing Zotero.
+- Payloads include the library name and attachment item keys. The companion's
+  key-choice workflow records the previous citekey and attachment path changes
+  verified by the same attachment item key in `zoteroChanges`. Direct Zotero
+  edits need not supply this history. Body/page links follow verified moves,
+  retaining page fragments, display text, and embeds. A missing old-key generated
+  filename may instead follow a unique current new-key attachment of the same
+  extension; recheck that the old target remains missing or empty before writing.
+  Existing unrelated files are preserved. Automatic key changes never delete files.
+- Zotero item add, modify, delete, trash, and restore notifications trigger a
+  debounced companion rescan, including direct citation-key and attachment
+  changes. Note links do not store attachment history; unmatched links require
+  review and are not paired automatically by filename or extension, except for
+  the explicitly scoped missing old-key generated filename described above.
+- When a note and Zotero already link to the same verified, non-empty file,
+  extra Obsidian attachment links to missing or zero-byte targets are removed
+  automatically. Files and links to non-empty targets are preserved; targets
+  are checked again before applying the cleanup. Short filenames and page links
+  are resolved through Obsidian to their actual vault paths before checking
+  existence and size; a missing vault-root namesake is not a missing attachment.
+- Duplicate-file sharing checks ignore missing indexed link targets, but still
+  require the duplicate, survivor, and Zotero attachment paths to exist and
+  stop on permission errors or actual shared references.
+- Ordinary item reconciliation locates notes once through the shared literature-note
+  finder and Obsidian's metadata cache; cross-library fallback runs only when needed.
+  Repeated attachment references reuse size/existence checks within that operation.
+  Sharing checks traverse cached references and link indexes once for all duplicate
+  candidates, including filesystem aliases. File comparisons reuse initial stats,
+  but still compare bytes and verify files after reading. Caches do not survive the
+  operation; cleanup targets are checked afresh before writes.
 - A prepared plan with `needsAttachmentCheck` requires the companion to enumerate
   paths for all file attachments in accessible Zotero libraries, including
   trashed items, and send them as `zoteroAttachmentPaths` on `apply-sync`.
@@ -89,6 +122,8 @@ overwrite dialog.
 - Process a batch with one modal per request, not one modal per note.
 - `askNoteDecision` serializes prompts; keep that so overlapping requests can't
   stack modals.
+- Opening the note from an attachment-review prompt opens it in a separate
+  Obsidian window and leaves the pending review open in the original window.
 - The Zotero client allows up to 120s for these requests because the user may be
   answering the modal. Do not make the server reject slow decisions.
 - Do existence checks and writes only after `ensureWorkspaceReady(app)`. During

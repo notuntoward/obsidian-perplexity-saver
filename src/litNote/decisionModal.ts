@@ -206,17 +206,24 @@ export function withNoteDecisionSession<T>(
 						grid.createEl("strong", { text: conflict.notePaths ? "Matching Obsidian note:" : "Obsidian note:" });
 						const note = grid.createDiv({ cls: "lit-note-identity-value" });
 						const noteLink = note.createEl("a", { text: conflict.notePaths ? notePath : notePath.split("/").pop() || notePath, attr: { href: "#" } });
+						const keepsReviewOpen = !conflict.notePaths && Boolean(review?.length);
+						const openTarget = conflict.notePaths ? "tab" : keepsReviewOpen ? "window" : false;
+						const noteOpenFollowUp = conflict.noteOpenFollowUp ?? (keepsReviewOpen
+							? "Return to this Obsidian window to continue the attachment review."
+							: "After editing, retry the update from Zotero.");
 						note.createDiv({ cls: "lit-note-edit-hint", text: conflict.notePaths
 							? "Opens the note in a new tab and closes this dialog."
-							: "Opening the note closes this dialog and cancels the current review." });
+							: keepsReviewOpen
+								? "Opens the note in a separate Obsidian window and keeps this attachment review open."
+								: "Opening the note closes this dialog and cancels the current review." });
 						noteLink.addEventListener("click", (event) => {
 							event.preventDefault();
-							closeForNote();
-							void app.workspace.openLinkText(notePath, "", conflict.notePaths ? "tab" : false).then(() => {
-								new Notice(conflict.noteOpenFollowUp ?? "After editing, retry the update from Zotero.", 10000);
+							if (!keepsReviewOpen) closeForNote();
+							void app.workspace.openLinkText(notePath, "", openTarget).then(() => {
+								new Notice(noteOpenFollowUp, 10000);
 							}).catch((error: unknown) => {
 								console.error("Could not open the Obsidian note", error);
-								new Notice(`Could not open the Obsidian note. Open it manually. ${conflict.noteOpenFollowUp ?? "After editing, retry the update from Zotero."}`, 10000);
+								new Notice(`Could not open the Obsidian note. Open it manually. ${noteOpenFollowUp}`, 10000);
 							});
 						});
 					}

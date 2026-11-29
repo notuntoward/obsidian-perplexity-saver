@@ -229,9 +229,7 @@ async function recoverInterruptedReview(
 					...(preservation ? { preservation } : {}),
 				};
 			}
-			const fm = app.metadataCache.getFileCache(note)?.frontmatter;
-			if (item.automaticAttachments && result.status === "prepared" && fm?.citekey === item.citekey &&
-				note.basename === item.citekey && !item.zoteroChanges) {
+			if (item.automaticAttachments && result.status === "prepared") {
 				const applied = await syncLitNote(app, settings, item, "auto", async () => {
 					throw new Error("The note requires a decision before it can be updated.");
 				}, { expectedContent: snapshot });
@@ -2183,7 +2181,7 @@ async function handleRequest(
 					}
 					if (result.status === "error") await showReconciliationError(app, session, item, result, plan.notePath);
 					else if (plan.mode === "auto") reportedAutoErrors.delete(errorKey(item));
-					if (result.status === "updated" && (plan.reviewKey || plan.mode === "metadata")) {
+					if (result.status === "updated") {
 						removeReview(plan.reviewKey ?? reviewKey(item));
 					}
 					const { identity: _identity, attachmentProblems: _attachmentProblems, errorTitle: _errorTitle, dialogMessage: _dialogMessage, ...responseEntry } = result;
