@@ -1,6 +1,57 @@
 import { describe, expect, it, vi } from "vitest";
 import { forwardWithoutRedirects, installClipboardSink, requestDecision, validateThreadUrl } from "../scripts/perplexity-debug.mjs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
+
+describe("installed userscript comparison", () => {
+  const reference = resolve(__dirname, "../browser-userscript/perplexity-obsidian-exporter-direct.user.js");
+  const command = resolve(__dirname, "../scripts/compare-userscript.mjs");
+
+  function compare(source: string | Buffer) {
+    const directory = mkdtempSync(join(tmpdir(), "pplx-script-"));
+    const file = join(directory, "supplied.txt");
+    try {
+      writeFileSync(file, source);
+      return spawnSync(process.execPath, [command, file], { encoding: "utf8" });
+    } finally {
+      rmSync(file);
+      rmdirSync(directory);
+    }
+  }
+
+  it("accepts identical scripts and differences limited to BOM or line endings", () => {
+    const source = readFileSync(reference, "utf8");
+    const identical = compare(source);
+    expect(identical.status).toBe(0);
+    expect(JSON.parse(identical.stdout)).toMatchObject({ byteIdentical: true, contentMatches: true, supplied: { syntax: "valid" } });
+    const normalized = compare("\uFEFF" + source.replace(/\r?\n/g, "\r\n"));
+    expect(normalized.status).toBe(0);
+    expect(JSON.parse(normalized.stdout)).toMatchObject({ byteIdentical: false, contentMatches: true, supplied: { syntax: "valid" } });
+  });
+
+  it("reports truncated and different scripts without printing their contents", () => {
+    const source = readFileSync(reference, "utf8");
+    const truncated = compare(source.slice(0, -100));
+    expect(truncated.status).toBe(1);
+    expect(JSON.parse(truncated.stdout)).toMatchObject({ contentMatches: false, supplied: { syntax: "unexpected end of input" } });
+    const different = compare(source + "\n// private marker");
+    expect(different.status).toBe(1);
+    expect(JSON.parse(different.stdout)).toMatchObject({ contentMatches: false, supplied: { syntax: "valid" } });
+    expect(different.stdout).not.toContain("private marker");
+  });
+
+  it("reports missing input explicitly", () => {
+    const result = spawnSync(process.execPath, [command], { encoding: "utf8" });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("Usage:");
+    const invalid = compare(Buffer.from([0xff]));
+    expect(invalid.status).toBe(2);
+    expect(invalid.stderr).toContain("decode supplied userscript as UTF-8");
+  });
+});
 
 describe("anonymous Perplexity debugging boundaries", () => {
   const thread = validateThreadUrl("https://www.perplexity.ai/search/example-thread");

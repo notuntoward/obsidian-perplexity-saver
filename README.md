@@ -356,6 +356,19 @@ previous processing.
 
 #### Automated userscript debugging
 
+To compare an installed script exported or copied to a file with the repository
+version, run:
+
+```bash
+node scripts/compare-userscript.mjs "C:\path\to\installed-exporter.js"
+```
+
+The comparison reports hashes, syntax status, and whether the content matches
+apart from line endings or a UTF-8 BOM. It reads only the supplied file and the
+repository script, does not print their contents, and exits nonzero for a
+mismatch, invalid syntax, or an unreadable file. It does not inspect browser
+profiles.
+
 The automated debugging harness uses fresh, anonymous Chromium and never imports
 your Chrome profile or sign-in state:
 
