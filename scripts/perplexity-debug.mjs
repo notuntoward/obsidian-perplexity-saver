@@ -40,11 +40,15 @@ document.getElementById("export").onclick = () => {
 export function validateThreadUrl(input) {
   const url = new URL(input);
   if (url.protocol !== "https:" || !threadHosts.has(url.hostname) ||
-      url.port || url.username || url.password || url.search || url.hash ||
-      !/^\/(?:search|page)\/[^/]+\/?$/.test(url.pathname)) {
-    throw new DebugRunError("Provide an HTTPS Perplexity thread URL without credentials, query, fragment, or a custom port.");
+      url.port || url.username || url.password || url.hash || !allowedThreadView(url) ||
+      !/^\/(?:search|page|session)\/[^/]+\/?$/.test(url.pathname)) {
+    throw new DebugRunError("Provide an HTTPS Perplexity thread URL without credentials, extra query parameters, fragment, or a custom port.");
   }
   return url;
+}
+
+function allowedThreadView(url) {
+  return !url.search || (/^\/session\/[^/]+\/?$/.test(url.pathname) && url.search === "?view=thread");
 }
 
 export function requestDecision(input, method, navigation, thread) {
@@ -54,7 +58,7 @@ export function requestDecision(input, method, navigation, thread) {
   if (navigation) {
     return threadHosts.has(url.hostname) &&
       url.pathname.replace(/\/$/, "") === thread.pathname.replace(/\/$/, "") &&
-      !url.search && !url.hash ? null : "navigation";
+      allowedThreadView(url) && !url.hash ? null : "navigation";
   }
   return assetDomains.some(domain => url.hostname === domain || url.hostname.endsWith(`.${domain}`))
     ? null : "host";

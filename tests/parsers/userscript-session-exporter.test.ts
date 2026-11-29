@@ -26,7 +26,7 @@ function helper(name: string) {
 
 function load(fetcher = vi.fn()) {
   const names = [
-    "buildComparableWithMap", "sessionComparable", "sessionMarkdownMarkers",
+    "buildComparableWithMap", "stripLogo", "sessionComparable", "sessionMarkdownMarkers",
     "sessionTurnsFromResults", "readSessionTurns", "normalizeSourceUrl",
     "displaySourceUrl", "sessionSourceMatches", "matchSessionChunk", "cleanSessionCitationLabels",
     "annotateSessionConversation",
@@ -35,8 +35,9 @@ function load(fetcher = vi.fn()) {
     sessionTurnsFromResults: (results: unknown) => SessionTurn[];
     readSessionTurns: () => Promise<SessionTurn[]>;
     annotateSessionConversation: (text: string, turns: SessionTurn[]) => AnnotatedExport;
+    stripLogo: (text: string) => { result: string; removed: boolean };
   } = new Function("document", "fetch", "location", names.map(helper).join("\n") +
-    "\nreturn { sessionTurnsFromResults, readSessionTurns, annotateSessionConversation };")(
+    "\nreturn { sessionTurnsFromResults, readSessionTurns, annotateSessionConversation, stripLogo };")(
       document, fetcher, new URL("https://www.perplexity.ai/session/test"),
     );
   return api;
@@ -423,6 +424,75 @@ describe("native session exports", () => {
     expect(urls[1].searchParams.get("cursor")).toBe("page&2");
     expect(fetcher.mock.calls[0][1].signal).toBe(fetcher.mock.calls[1][1].signal);
     expect(trap).not.toHaveBeenCalled();
+  });
+
+  it("verifies Computer sessions including canceled file-writing turns and renumbered lists", async () => {
+    const data = [
+      { id: "canceled", prompt: "Write the file", response: "Writing to brief.md", sources: [] },
+      { id: "done", prompt: "Review it", response: "2. First item\n\n3. Second item.", sources: [] },
+      { id: "cited", prompt: "Give a source", response: "A cited fact.[1]", sources: [{ url: "https://example.com/source" }] },
+    ];
+    const plain = apiEntries(data).map(entry => ({
+      ...entry, text: JSON.stringify([{ content: { answer: JSON.stringify({ workflow_snapshots: {} }) } }]),
+    }));
+    const structured = results(data).map((entry, index) => index ? entry : {
+      ...entry,
+      blocks: [
+        { workflow_block: { status: "WORKFLOW_CANCELED", steps: [] } },
+        { unified_assets_block: { assets: [{ doc_file: { filename: "brief.md" } }] } },
+      ],
+    });
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: plain, has_next_page: false }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: structured, has_next_page: false }) });
+    const api = load(fetcher);
+    const extracted = await api.readSessionTurns();
+    const native = '<img src="https://frontend-cdn.perplexity.ai/_agi_assets/marketing/hub/brand/logos/2026-10-21/perplexity-horizontal-lockup-offblack.png"/>\n\n' +
+      '# Write the file\n\nWriting to brief.md\n\n---\n\n# Review it\n\n1. First item\n\n```\n1. Second item.\n```\n\n---\n\n# Give a source\n\nA cited fact.[^3_1]\n\n[^3_1]: https://example.com/source';
+    const output = api.annotateSessionConversation(api.stripLogo(native).result, extracted);
+    const dialog = parsePerplexityDialog(output.text);
+    expect(dialog.turns.map(t => t.role)).toEqual(["prompt", "ai", "prompt", "ai", "prompt", "ai"]);
+    expect(dialog.turns[1].rawText).toBe("Writing to brief.md");
+    expect(dialog.turns[3].rawText).toBe(data[1].response);
+    expect(dialog.turns[5].citations[0].url).toBe(data[2].sources[0].url);
+    const urls = fetcher.mock.calls.map(call => new URL(String(call[0])));
+    expect(urls[1].searchParams.get("with_schematized_response")).toBe("true");
+    expect(urls[1].searchParams.getAll("supported_block_use_cases")).toContain("workflow_steps");
+    expect(urls[1].searchParams.getAll("supported_block_use_cases")).toContain("unified_assets");
+    expect(() => api.annotateSessionConversation(api.stripLogo(native.replace("brief.md", "other.md")).result, extracted)).toThrow(/verify/i);
+    expect(() => api.annotateSessionConversation(api.stripLogo(native.replace("brief.md", "brief-md")).result, extracted)).toThrow(/verify/i);
+    expect(() => api.annotateSessionConversation(api.stripLogo(native.replace("Writing to brief.md", "Unexpected content\n\nWriting to brief.md")).result, extracted)).toThrow(/verify/i);
+  });
+
+  it("does not ignore changed ordered numbers in fenced code", () => {
+    const data = [{ ...turns()[0], response: "Example:\n\n```text\n3. Important code\n```\n\nDone.", sources: [], computer: true }];
+    expect(() => load().annotateSessionConversation(nativeExport(data).replace("3. Important code", "1. Important code"), data)).toThrow(/verify/i);
+  });
+
+  it("rejects canceled turns without exactly one supported file", () => {
+    const entry = {
+      uuid: "canceled", query_str: "Write a file", status: "COMPLETED",
+      blocks: [{ workflow_block: { status: "WORKFLOW_CANCELED", steps: [] } }],
+    };
+    const api = load();
+    expect(() => api.sessionTurnsFromResults([entry])).toThrow(/canceled/i);
+    expect(() => api.sessionTurnsFromResults([{ ...entry, blocks: [
+      ...entry.blocks, { unified_assets_block: { assets: [{ doc_file: { filename: "a.md" } }, { doc_file: { filename: "b.md" } }] } },
+    ] }])).toThrow(/canceled/i);
+  });
+
+  it("rejects a Computer session that changes between the plain and structured requests", async () => {
+    const plain = { ...apiEntries()[0], text: JSON.stringify([{ content: { answer: '{"workflow_snapshots":{}}' } }]) };
+    const structured = { ...results()[0], query_str: "A different prompt" };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: [plain], has_next_page: false }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: [structured], has_next_page: false }) });
+    await expect(load(fetcher).readSessionTurns()).rejects.toThrow(/changed/i);
+  });
+
+  it("continues to reject changed list numbering in ordinary sessions", () => {
+    const data = [{ ...turns()[0], response: "3. Third item.[1]" }];
+    expect(() => load().annotateSessionConversation(nativeExport(data).replace("3. Third item", "1. Third item"), data)).toThrow(/verify/i);
   });
 
   it.each([

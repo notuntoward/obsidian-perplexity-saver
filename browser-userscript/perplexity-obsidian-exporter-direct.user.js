@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Perplexity → Obsidian Markdown Exporter (Direct & Robust)
 // @namespace    scott-otterson-obsidian-export-direct
-// @version      8.26
+// @version      8.27
 // @description  One-click Perplexity Markdown capture for Obsidian, with full session prompts and verified responses/sources. No Complexity extension required.
 // @match        https://www.perplexity.ai/*
 // @match        https://perplexity.ai/*
@@ -121,6 +121,7 @@
 
   function stripLogo(text) {
     const patterns = [
+      /^\s*<img\b[^>]*\bsrc=["']https:\/\/frontend-cdn\.perplexity\.ai\/_agi_assets\/marketing\/hub\/brand\/logos\/[^"']+["'][^>]*\/?>\s*/i,
       /<img\b[^>]*\bsrc=["'][^"']*(?:pplx[-_]?full[-_]?logo|perplexity[-_]?logo)[^"']*["'][^>]*\/?>\s*/gi,
       /!\[[^\]]*\]\([^)]*(?:pplx[-_]?full[-_]?logo|perplexity[-_]?logo)[^)]*\)\s*/gi,
       /<img\b[^>]*\bsrc=["'][^"']*r2cdn\.perplexity\.ai[^"']*["'][^>]*\/?>\s*/gi,
@@ -1218,6 +1219,7 @@
     const ids = new Set();
     return results.map((entry) => {
       let response, sources;
+      let canceled = false;
       const apiRecord = entry.status === "completed" && typeof entry.text === "string";
       if (apiRecord) {
         const steps = JSON.parse(entry.text);
@@ -1233,13 +1235,23 @@
         const answers = workflow?.steps?.flatMap((step) => step.items || []).filter(
           (item) => item.type === "WORKFLOW_ITEM_TEXT" && item.variant === "answer"
         );
-        if (entry.status !== "COMPLETED" || workflow?.status !== "WORKFLOW_COMPLETED" ||
+        if (entry.status === "COMPLETED" && workflow?.status === "WORKFLOW_CANCELED" && answers?.length === 0) {
+          const assets = entry.blocks?.find((b) => b.unified_assets_block)?.unified_assets_block?.assets;
+          const filename = Array.isArray(assets) && assets.length === 1 && assets[0]?.doc_file?.filename;
+          if (typeof filename !== "string" || !filename.trim() || /[\r\n]/.test(filename) ||
+              !Array.isArray(sources) || sources.length) {
+            throw new Error("Canceled session turn data is incomplete or unsupported.");
+          }
+          response = `Writing to ${filename}`;
+          canceled = true;
+        } else if (entry.status !== "COMPLETED" || workflow?.status !== "WORKFLOW_COMPLETED" ||
             !answers?.length || answers.some((item) =>
               typeof item.payload?.text_payload?.text !== "string" ||
               item.payload.text_payload.is_streaming)) {
           throw new Error("Session conversation data is incomplete or unsupported.");
+        } else {
+          response = answers.map((item) => item.payload.text_payload.text).join("\n\n");
         }
-        response = answers.map((item) => item.payload.text_payload.text).join("\n\n");
       }
       if (typeof entry.uuid !== "string" || ids.has(entry.uuid) ||
           typeof entry.query_str !== "string" || !entry.query_str.trim() ||
@@ -1249,7 +1261,7 @@
       }
       ids.add(entry.uuid);
       if (!response.trim()) throw new Error("Session answer is empty.");
-      return { id: entry.uuid, prompt: entry.query_str, response, sources: sources.map((s) => {
+      return { id: entry.uuid, prompt: entry.query_str, response, ...(canceled ? { canceled: true } : {}), sources: sources.map((s) => {
         if (!apiRecord) return { url: s.url };
         // API source URLs can carry an HTML-entity layer absent from native Markdown.
         const decoded = new DOMParser().parseFromString(s.url, "text/html").body.textContent || "";
@@ -1263,38 +1275,76 @@
     // the live conversation and native export contain many more.
     const session = location.pathname.match(/^\/session\/([^/]+)\/?$/);
     if (!session) throw new Error("Cannot identify the session to export.");
-    const entries = [];
-    const cursors = new Set();
     const signal = AbortSignal.timeout(15000);
-    let cursor = null;
-    for (let page = 0; page < 10; page++) {
-      const url = new URL(`/rest/thread/${encodeURIComponent(session[1])}`, location.origin);
-      url.search = new URLSearchParams({
-        version: "2.18", source: "default", from_first: "true", limit: "100",
-      }).toString();
-      if (cursor !== null) url.searchParams.set("cursor", cursor);
-      const response = await fetch(url, { credentials: "same-origin", signal });
-      if (!response.ok) throw new Error(`Session request failed (HTTP ${response.status}).`);
-      const data = await response.json();
-      if (!Array.isArray(data?.entries) || !data.entries.length ||
-          typeof data.has_next_page !== "boolean") {
-        throw new Error("Session response is incomplete or unsupported.");
+    async function readPages(schematized) {
+      const entries = [];
+      const cursors = new Set();
+      let cursor = null;
+      for (let page = 0; page < 10; page++) {
+        const url = new URL(`/rest/thread/${encodeURIComponent(session[1])}`, location.origin);
+        url.search = new URLSearchParams({
+          version: "2.18", source: "default", from_first: "true", limit: "100",
+        }).toString();
+        if (schematized) {
+          url.searchParams.set("with_schematized_response", "true");
+          url.searchParams.set("with_parent_info", "true");
+          for (const useCase of [
+            "workflow_steps", "unified_assets", "asset_diff_assets", "write_delta",
+            "bash_delta", "run_subagent_delta", "background_agents", "markdown",
+          ]) url.searchParams.append("supported_block_use_cases", useCase);
+        }
+        if (cursor !== null) url.searchParams.set("cursor", cursor);
+        const response = await fetch(url, { credentials: "same-origin", signal });
+        if (!response.ok) throw new Error(`Session request failed (HTTP ${response.status}).`);
+        const data = await response.json();
+        if (!Array.isArray(data?.entries) || !data.entries.length ||
+            typeof data.has_next_page !== "boolean") {
+          throw new Error("Session response is incomplete or unsupported.");
+        }
+        entries.push(...data.entries);
+        if (entries.length > 1000) throw new Error("Session conversation is too large to verify.");
+        if (!data.has_next_page) return entries;
+        if (typeof data.next_cursor !== "string" || !data.next_cursor || cursors.has(data.next_cursor)) {
+          throw new Error("Session pagination cursor is missing or repeated.");
+        }
+        cursor = data.next_cursor;
+        cursors.add(cursor);
       }
-      entries.push(...data.entries);
-      if (entries.length > 1000) throw new Error("Session conversation is too large to verify.");
-      if (!data.has_next_page) return sessionTurnsFromResults(entries);
-      if (typeof data.next_cursor !== "string" || !data.next_cursor || cursors.has(data.next_cursor)) {
-        throw new Error("Session pagination cursor is missing or repeated.");
-      }
-      cursor = data.next_cursor;
-      cursors.add(cursor);
+      throw new Error("Session pagination limit reached before the full conversation was read.");
     }
-    throw new Error("Session pagination limit reached before the full conversation was read.");
+    const entries = await readPages(false);
+    const hasWorkflowSnapshots = entries.some((entry) => {
+      if (entry.status !== "completed" || typeof entry.text !== "string") return false;
+      const steps = JSON.parse(entry.text);
+      const serialized = Array.isArray(steps) && steps.at(-1)?.content?.answer;
+      if (typeof serialized !== "string") return false;
+      const answer = JSON.parse(serialized);
+      return answer && typeof answer === "object" && Object.hasOwn(answer, "workflow_snapshots");
+    });
+    if (!hasWorkflowSnapshots) return sessionTurnsFromResults(entries);
+    const structured = await readPages(true);
+    if (structured.length !== entries.length || structured.some((entry, i) =>
+      entry.uuid !== entries[i].uuid || entry.query_str !== entries[i].query_str)) {
+      throw new Error("Session changed while reading structured conversation data.");
+    }
+    return sessionTurnsFromResults(structured).map((turn) => ({ ...turn, computer: true }));
   }
 
-  function sessionComparable(text) {
+  function sessionComparable(text, normalizeLists = false, ignoreFences = false) {
+    // Perplexity can restart ordered-list numbers in its native Markdown.
+    let fence = null;
+    const comparable = text.split("\n").map((line) => {
+      const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      if (marker) {
+        if (!fence) fence = marker[1];
+        else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
+        return line;
+      }
+      return !normalizeLists || (fence && !ignoreFences) ? line :
+        line.replace(/^ {0,3}\d{1,9}[.)](?=[ \t])/, (match) => " ".repeat(match.length));
+    }).join("\n");
     // Keep offsets into the original Markdown while ignoring citation syntax.
-    return buildComparableWithMap(text.replace(
+    return buildComparableWithMap(comparable.replace(
       /\[\^\d+_\d+\]|\[\d+\]/g, (match) => " ".repeat(match.length)
     ), true);
   }
@@ -1412,8 +1462,11 @@
       .replace(/\$\$[ \t]*\n([^\n]+)\n\$\$(?=\[\^\d+_\d+\])/g, (block, label) =>
         turn.response.includes(`[${label}]`) && !turn.response.includes(block) ? `[${label}]` : block
       ).trim();
-    const actual = sessionComparable(body);
-    const expected = sessionComparable(turn.response).stripped;
+    const normalizeLists = turn.computer && !turn.sources.length;
+    const ignoreFences = normalizeLists &&
+      !/^ {0,3}(?:`{3,}|~{3,})/m.test(turn.response) && !/^(?: {4}|\t)\S/m.test(turn.response);
+    const actual = sessionComparable(body, normalizeLists, ignoreFences);
+    const expected = sessionComparable(turn.response, normalizeLists, ignoreFences).stripped;
     const start = actual.stripped.indexOf(expected);
     if (!expected) return fail("empty-answer");
     if (start < 0) {
@@ -1438,7 +1491,11 @@
     if (actual.stripped.indexOf(expected, start + 1) !== -1) return fail("answer-repeated");
     const responseStart = body.lastIndexOf("\n", actual.map[start] - 1) + 1;
     const response = body.slice(responseStart).trim();
-    if (sessionComparable(response).stripped !== expected) return fail("answer-line-start");
+    if (sessionComparable(response, normalizeLists, ignoreFences).stripped !== expected) return fail("answer-line-start");
+    if (turn.canceled && (response !== turn.response ||
+        sessionComparable(body.slice(0, responseStart)).stripped !== sessionComparable(turn.prompt).stripped)) {
+      return fail("canceled-prompt-mismatch");
+    }
 
     const references = [...response.matchAll(/\[\^(\d+)_(\d+)\]/g)];
     const badRef = references.find((ref) => Number(ref[1]) !== number ||
@@ -1455,7 +1512,8 @@
         present: [...actualCitations].slice(0, 12),
       });
     }
-    return { prompt: turn.prompt, response: cleanSessionCitationLabels(response, turn.response), sources };
+    const verifiedResponse = turn.computer && !turn.sources.length ? turn.response : cleanSessionCitationLabels(response, turn.response);
+    return { prompt: turn.prompt, response: verifiedResponse, sources };
   }
 
   function cleanSessionCitationLabels(response, original) {

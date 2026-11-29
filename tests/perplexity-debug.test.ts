@@ -32,6 +32,20 @@ describe("anonymous Perplexity debugging boundaries", () => {
     expect(requestDecision("https://perplexity.ai.evil.example/script.js", "GET", false, thread)).toBe("host");
   });
 
+  it("allows only the approved public session and its thread-view selector", () => {
+    const session = validateThreadUrl("https://www.perplexity.ai/session/example?view=thread");
+    expect(requestDecision("https://www.perplexity.ai/session/example", "GET", true, session)).toBeNull();
+    expect(requestDecision("https://www.perplexity.ai/session/example?view=thread", "GET", true, session)).toBeNull();
+    expect(requestDecision("https://www.perplexity.ai/session/other?view=thread", "GET", true, session)).toBe("navigation");
+    for (const url of [
+      "https://www.perplexity.ai/session/example?view=thread&token=secret",
+      "https://www.perplexity.ai/session/example?view=other",
+      "https://www.perplexity.ai/search/example?view=thread",
+    ]) expect(() => validateThreadUrl(url)).toThrow();
+    expect(requestDecision("https://www.perplexity.ai/session/example?token=secret", "GET", true, session)).toBe("navigation");
+    expect(requestDecision("https://www.perplexity.ai/session/example?view=thread", "POST", true, session)).toBe("method");
+  });
+
   it("intercepts both userscript and native clipboard writes without touching the host clipboard", async () => {
     const isolated = runInNewContext(`(${installClipboardSink.toString()})(); ({
       writeGrant: GM_setClipboard,

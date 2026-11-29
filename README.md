@@ -308,8 +308,12 @@ total timeout and limits of 10 pages / 1,000 turns; incomplete or failed request
 leave the clipboard unchanged. Responses and source URL footnotes come from the native export.
 Before copying, it checks response text (ignoring formatting/citation syntax),
 cited source numbers, every source URL and the conversation's turn order.
-It preserves native response formatting; it does not add source-card snippets
-or titles that the native export omits.
+It preserves native response formatting except for source-free Computer answers,
+where it uses the verified structured answer to avoid native list/fence corruption.
+It does not add source-card snippets or titles that the native export omits.
+Version 8.27 supports Computer sessions with completed answers and canceled
+single-file-writing turns when their native export matches the structured data.
+Unsupported or incomplete Computer turns still use the native-file fallback.
 Version 8.20 also accepts completed answers that omit the web-source block
 because they did not use web search, including sessions mixing sourced and
 source-free answers. Malformed source blocks and unresolved citations still
@@ -361,8 +365,9 @@ node scripts/perplexity-debug.mjs --self-test
 
 The smoke test checks prompt/response boundaries, paragraphs, citations, and
 network restrictions with synthetic content. For a live check, pass an approved
-public `/search/` or `/page/` thread URL without credentials, query parameters,
-or fragments. HTTP redirects, authentication pages, challenges, POST requests,
+public `/search/`, `/page/`, or `/session/` thread URL without credentials or
+fragments. Only `/session/` URLs may include `?view=thread`; other query parameters
+are rejected. HTTP redirects, authentication pages, challenges, POST requests,
 popups, downloads, WebSockets, and service workers are stopped rather than bypassed.
 
 The harness keeps the simulated clipboard grant in browser memory and saves no
@@ -424,8 +429,9 @@ The smoke test checks prompt/response boundaries, paragraph and citation
 preservation, and request blocking without contacting Perplexity. If Chromium
 is missing, run `npx playwright install chromium` first.
 
-For a live check, pass an approved public `/search/` or `/page/` thread URL
-without query parameters or a fragment. A second argument can be a trusted
+For a live check, pass an approved public `/search/`, `/page/`, or `/session/`
+thread URL without a fragment. Only `/session/` URLs may include `?view=thread`;
+other query parameters are rejected. A second argument can be a trusted
 local `.mjs` scenario; without one, the harness does not click Export. Use the
 final thread URL directly: HTTP redirects are not followed. If sign-in or a
 browser challenge is required, stop rather than reusing a Chrome profile.
