@@ -47,6 +47,8 @@ import { clearItemTrashRequests, finishItemTrash, itemTrashRequests } from "./zo
 import type { BulkProposal } from "./pendingReviews";
 import { OLD_INDICATOR_TAG } from "./propertyUtils";
 import { findIdenticalAttachments } from "./attachmentIdentity";
+import { getPreservedAttachmentInventory, isPreservedAttachmentSnapshot, resetPreservedAttachmentInventory, setPreservedAttachmentInventory } from "./preservedAttachmentInventory";
+import type { PreservedAttachmentSnapshot } from "./preservedAttachmentInventory";
 import type { IdenticalAttachment } from "./attachmentIdentity";
 import { assertAttachmentsUnshared } from "./attachmentSharing";
 import { verifyAttachmentCopy } from "./attachmentMove";
@@ -147,6 +149,7 @@ function syncInput(item: ZoteroItemPayload, mode: SyncPlan["mode"]): string {
 		attachments: item.attachments, citationKeyCheck: item.citationKeyCheck,
 		linkedAttachmentBaseDirectory: item.linkedAttachmentBaseDirectory,
 		libraryName: item.libraryName, zoteroChanges: item.zoteroChanges, automaticAttachments: item.automaticAttachments,
+		preservation: getPreservedAttachmentInventory()?.filter((record) => record.itemkey === item.itemkey && record.libraryURI === item.libraryURI),
 	};
 	return JSON.stringify(mode === "auto"
 		? {
@@ -173,28 +176,32 @@ function errorMessage(err: unknown): string {
 async function recoverInterruptedReview(
 	app: App, settings: LitNoteServerSettings, item: ZoteroItemPayload,
 	automaticAttachmentPaths?: Array<{ itemkey: string; sourcePath: string; destinationPath: string; archivePath?: string; archiveDirectory?: string;
-	}>
+	}>, repairRecovery = false
 ): Promise<LitNoteItemResult> {
 	return runSerialized(async () => {
 		await ensureWorkspaceReady(app);
 		const key = reviewKey(item);
 		const existing = allReviews().find((entry) => entry.key === key);
-		if (existing?.automaticRecovery && existing.requested && existing.automaticAttachment) {
+		const repeating = !!(existing?.automaticRecovery && existing.requested && existing.automaticAttachment);
+		const revision = repeating ? 0 : beginInterruptedRecovery(key);
+		const matches = getLitNoteFiles(app, settings.litNotesFolder).filter((file) => {
+			const fm = app.metadataCache.getFileCache(file)?.frontmatter;
+			return fm?.zotero_item_key === item.itemkey && fm?.zotero_library_uri === item.libraryURI;
+		});
+		if (matches.length !== 1) return { citekey: item.citekey, status: "error", error: "Could not uniquely identify the matching note for the interrupted update." };
+		const note = matches[0];
+		const preservation = automaticAttachmentPaths && (item.automaticAttachments || repairRecovery)
+			? repairRecovery
+				? await recordRecoveredAutomaticAttachments(app, note, item, automaticAttachmentPaths, true)
+				: await recordRecoveredAutomaticAttachments(app, note, item, automaticAttachmentPaths)
+			: undefined;
+		if (repeating) {
 			return { citekey: item.citekey, status: "pending-review", automaticRecoveryPending: true,
+				...(preservation ? { preservation } : {}),
 			};
 		}
-		const revision = beginInterruptedRecovery(key);
 		beginReviewOperation(key);
 		try {
-			const matches = getLitNoteFiles(app, settings.litNotesFolder).filter((file) => {
-				const fm = app.metadataCache.getFileCache(file)?.frontmatter;
-				return (
-					fm?.zotero_item_key === item.itemkey && fm?.zotero_library_uri === item.libraryURI
-				);
-			});
-			if (matches.length !== 1) return { citekey: item.citekey, status: "error", error: "Could not uniquely identify the matching note for the interrupted update.",
-				};
-			const note = matches[0];
 			const before = await app.vault.read(note);
 			let result: SyncResult;
 			try {
@@ -207,23 +214,19 @@ async function recoverInterruptedReview(
 				if ((await app.vault.read(note)) !== before) throw new Error("The note changed while the interrupted update was checked.");
 				queueReconciliation(app, settings, item, error.reason, error.notePath ?? note.path, error.proposal);
 				finishInterruptedRecovery(key, revision, false);
-				return { citekey: item.citekey, status: "pending-review" };
+				return { citekey: item.citekey, status: "pending-review", ...(preservation ? { preservation } : {}) };
 			}
 			if ((await app.vault.read(note)) !== before) throw new Error("The note changed while the interrupted update was checked.");
 			if (result.status === "missing") return { citekey: item.citekey, status: "error", error: "The matching note is missing.",
 				};
-			if (result.status === "attachment-error") return { citekey: item.citekey, status: result.status, error: result.error };
-			let snapshot = before;
-			if (item.automaticAttachments && automaticAttachmentPaths &&
-				(result.status === "skipped" || result.status === "prepared" || result.attachmentMove?.automatic)) {
-				await recordRecoveredAutomaticAttachments(app, note, item, automaticAttachmentPaths);
-				snapshot = await app.vault.read(note);
-			}
+			if (result.status === "attachment-error") return { citekey: item.citekey, status: result.status, error: result.error, ...(preservation ? { preservation } : {}) };
+			const snapshot = before;
 			if (result.attachmentMove?.automatic && result.snapshot !== undefined) {
 				queueReconciliation(app, settings, item, "Automatic attachment reconciliation", note.path, undefined, result.attachmentMove);
 				finishInterruptedRecovery(key, revision, false);
 				requestAutomaticAttachment(key, snapshot, true);
 				return { citekey: item.citekey, status: "pending-review", automaticRecoveryPending: true,
+					...(preservation ? { preservation } : {}),
 				};
 			}
 			const fm = app.metadataCache.getFileCache(note)?.frontmatter;
@@ -236,18 +239,18 @@ async function recoverInterruptedReview(
 					throw new Error(applied.error ?? "Could not finish the automatic attachment update.");
 				}
 				finishInterruptedRecovery(key, revision, true);
-				return { citekey: item.citekey, status: "skipped" };
+				return { citekey: item.citekey, status: "skipped", ...(preservation ? { preservation } : {}) };
 			}
 			if (result.status === "skipped") {
 				finishInterruptedRecovery(key, revision, true);
-				return { citekey: item.citekey, status: "skipped" };
+				return { citekey: item.citekey, status: "skipped", ...(preservation ? { preservation } : {}) };
 			}
 			if (result.status !== "error" && result.status !== "prepared" && result.status !== "set-zotero-key") {
 				throw new Error("The interrupted update could not be checked without changing the note.");
 			}
 			queueReconciliation(app, settings, item, result.errorTitle ?? "Note changes need confirmation", result.identity?.notePath ?? result.notePath ?? note.path, undefined, result.attachmentMove);
 			finishInterruptedRecovery(key, revision, false);
-			return { citekey: item.citekey, status: "pending-review" };
+			return { citekey: item.citekey, status: "pending-review", ...(preservation ? { preservation } : {}) };
 		} finally {
 			endReviewOperation(key);
 		}
@@ -1078,6 +1081,61 @@ async function cleanupOldIndicatorTags(app: App, settings: LitNoteServerSettings
 	return { success: errors.length === 0, removed, errors };
 }
 
+function preservationSnapshot(notePath: string, fm: Record<string, unknown> | undefined): PreservedAttachmentSnapshot | undefined {
+	if (!fm || (!Object.hasOwn(fm, "zotero_attachment_preserved_keys") && !Object.hasOwn(fm, "zotero_attachment_preserved_copies"))) return undefined;
+	if ((fm.zotero_item_key !== undefined && typeof fm.zotero_item_key !== "string") ||
+		(fm.zotero_library_uri !== undefined && typeof fm.zotero_library_uri !== "string"))
+		throw new Error(`${notePath}: the Zotero identity is invalid.`);
+	return {
+		notePath,
+		...(typeof fm.zotero_item_key === "string" ? { itemkey: fm.zotero_item_key } : {}),
+		...(typeof fm.zotero_library_uri === "string" ? { libraryURI: fm.zotero_library_uri } : {}),
+		...(Object.hasOwn(fm, "zotero_attachment_preserved_keys") ? { preservedKeys: fm.zotero_attachment_preserved_keys } : {}),
+		...(Object.hasOwn(fm, "zotero_attachment_preserved_copies") ? { preservedCopies: fm.zotero_attachment_preserved_copies } : {}),
+	};
+}
+
+async function collectPreservationSnapshots(app: App, settings: LitNoteServerSettings): Promise<PreservedAttachmentSnapshot[]> {
+	const folderError = litNotesFolderError(settings.litNotesFolder);
+	if (folderError) throw new Error(folderError);
+	await ensureWorkspaceReady(app);
+	const folder = settings.litNotesFolder.trim();
+	if (folder && !app.vault.getAbstractFileByPath(normalizePath(folder))) throw new Error("Literature notes folder is unavailable.");
+	const snapshots: PreservedAttachmentSnapshot[] = [];
+	const files = app.vault.getMarkdownFiles().filter((file) => folder
+		? isDirectChildOfFolder(file, folder)
+		: !file.path.includes("/"));
+	for (const file of files) {
+		const snapshot = preservationSnapshot(file.path, await readIndexedFrontmatter(app, file, true));
+		if (snapshot) snapshots.push(snapshot);
+	}
+	return snapshots;
+}
+
+async function removePreservationSnapshots(app: App, snapshots: PreservedAttachmentSnapshot[]): Promise<{ success: boolean; removed: number; errors: string[] }> {
+	await ensureWorkspaceReady(app);
+	const available = new Set((getPreservedAttachmentInventory() ?? []).map((snapshot) => JSON.stringify(snapshot)));
+	const errors: string[] = [];
+	let removed = 0;
+	for (const snapshot of snapshots) {
+		try {
+			if (!available.has(JSON.stringify(snapshot))) throw new Error("The preserved record is not in the inventory.");
+			const file = app.vault.getAbstractFileByPath(snapshot.notePath);
+			if (!(file instanceof TFile)) throw new Error("The note is missing.");
+			await app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+				if (JSON.stringify(preservationSnapshot(file.path, fm)) !== JSON.stringify(snapshot))
+					throw new Error("The note's preservation data or identity changed; retry.");
+				delete fm.zotero_attachment_preserved_keys;
+				delete fm.zotero_attachment_preserved_copies;
+			});
+			removed++;
+		} catch (error) {
+			errors.push(`${snapshot.notePath}: ${errorMessage(error)}`);
+		}
+	}
+	return { success: errors.length === 0, removed, errors };
+}
+
 async function fillMissingLibraryURIs(app: App, settings: LitNoteServerSettings, notes: Array<{ notePath: string; itemkey: string; libraryURI: string }>): Promise<{ success: boolean; updated: number; reordered: number; unfilled: number; errors: string[];
 }> {
 	const folderError = litNotesFolderError(settings.litNotesFolder);
@@ -1190,10 +1248,16 @@ async function handleRequest(
 		sendJson(res, 200, { success: true, identities });
 		return;
 	}
-	if (req.method === "GET" && (req.url === "/lit-note-review-requests" || req.url === "/lit-note-review-requests?bulk=1")) {
+	if (req.method === "GET" && (req.url === "/lit-note-review-requests" || req.url === "/lit-note-review-requests?bulk=1" || req.url === "/lit-note-review-requests?bulk=1&preservation=1")) {
 		const identity = ({ itemkey, libraryURI }: { itemkey: string; libraryURI: string }) => ({ itemkey, libraryURI,
 		});
-		const supportsBulk = req.url.endsWith("?bulk=1");
+		const supportsBulk = req.url !== "/lit-note-review-requests";
+		const supportsPreservation = req.url.endsWith("&preservation=1");
+		const attachmentPending = requestedReviews().some((entry) => entry.operation === "attachment-move" || entry.operation === "attachment-repair");
+		if (attachmentPending && (!supportsPreservation || !getPreservedAttachmentInventory())) {
+			sendJson(res, 200, { success: false, error: "Update the Zotero companion and reconnect its preservation inventory before moving attachments." });
+			return;
+		}
 		sendJson(res, 200, {
 			success: true,
 			requests: requestedReviews().filter((entry) => (!entry.uncertain || entry.operation === "attachment-repair") && (supportsBulk || !entry.operation))
@@ -1277,6 +1341,30 @@ async function handleRequest(
 	}
 	for (const key of activeReviews) beginReviewOperation(key);
 	try {
+		if (parsed.action === "collect-preserved-attachments" || parsed.action === "set-preserved-attachment-inventory" || parsed.action === "remove-preserved-attachments") {
+			if (req.headers?.origin || !req.headers?.["content-type"]?.toLowerCase().startsWith("application/json")) {
+				sendJson(res, 403, { success: false, error: "Preservation inventory requires a local JSON request without an Origin header." });
+				return;
+			}
+			if (parsed.action === "collect-preserved-attachments") {
+				const snapshots = await runSerialized(() => collectPreservationSnapshots(app, settings));
+				sendJson(res, 200, { success: true, snapshots });
+				return;
+			}
+			if (!Array.isArray(parsed.snapshots) || !parsed.snapshots.every(isPreservedAttachmentSnapshot)) {
+				sendJson(res, 400, { success: false, error: "Invalid preservation inventory." });
+				return;
+			}
+			const snapshots = parsed.snapshots;
+			if (parsed.action === "set-preserved-attachment-inventory") {
+				await runSerialized(async () => setPreservedAttachmentInventory(snapshots));
+				sendJson(res, 200, { success: true });
+				return;
+			}
+			const result = await runSerialized(() => removePreservationSnapshots(app, snapshots));
+			sendJson(res, 200, result);
+			return;
+		}
 		if (parsed.action === "fill-missing-library-uris") {
 			if (req.headers?.origin || !req.headers?.["content-type"]?.toLowerCase().startsWith("application/json")) {
 				sendJson(res, 403, { success: false, error: "Cleanup requires a local JSON request without an Origin header.",
@@ -1349,8 +1437,17 @@ async function handleRequest(
 				});
 				return;
 			}
+			if (parsed.repairRecovery !== undefined && (typeof parsed.repairRecovery !== "boolean" ||
+				(parsed.repairRecovery && !parsed.automaticAttachmentPaths))) {
+				sendJson(res, 400, { success: false, error: "Invalid attachment repair recovery snapshot." });
+				return;
+			}
+			if (parsed.automaticAttachmentPaths && (parsed.preservationInventory !== true || !getPreservedAttachmentInventory())) {
+				sendJson(res, 200, { success: false, error: "The Zotero companion must provide its preservation inventory before attachment recovery." });
+				return;
+			}
 			try {
-				sendJson(res, 200, resultsResponse([await recoverInterruptedReview(app, settings, item, parsed.automaticAttachmentPaths),
+				sendJson(res, 200, resultsResponse([await recoverInterruptedReview(app, settings, item, parsed.automaticAttachmentPaths, parsed.repairRecovery),
 					]));
 			} catch (error) {
 				console.error("Could not recheck an interrupted Zotero review", error);
@@ -1664,11 +1761,14 @@ async function handleRequest(
 							...(move.copied ? { copied: true } : {}),
 							...(move.referenceCheckFailed ? { referenceCheckFailed: true } : {}),
 						}));
-					if (repair || candidate.automatic) await finishAttachmentMove(app, settings, item, candidate, preservedSources, entry.repairSnapshot);
-					else await finishAttachmentMove(app, settings, item, candidate, preservedSources);
+					if (preservedSources.length && (parsed.preservationInventory !== true || !getPreservedAttachmentInventory()))
+						throw new Error("The Zotero companion must provide its preservation inventory before completing an attachment move.");
+					const completed = repair || candidate.automatic
+						? await finishAttachmentMove(app, settings, item, candidate, preservedSources, entry.repairSnapshot)
+						: await finishAttachmentMove(app, settings, item, candidate, preservedSources);
 					if (repair) finishUncertainAttachmentRepair(entry.key);
 					else finishAttachmentCorrection(entry.key);
-					return { citekey: item.citekey, status: "updated" };
+					return { citekey: item.citekey, status: "updated", ...(completed?.preservation ? { preservation: completed.preservation } : {}) };
 				} catch (error) {
 					const message = errorMessage(error);
 					if (repair) {
@@ -2211,6 +2311,7 @@ export function startLitNoteServer(app: App, settings: LitNoteServerSettings): h
  */
 export function stopLitNoteServer(server: http.Server): void {
 	syncPlans.clear();
+	resetPreservedAttachmentInventory();
 	clearReviews();
 	clearItemTrashRequests();
 	server.close((err) => {

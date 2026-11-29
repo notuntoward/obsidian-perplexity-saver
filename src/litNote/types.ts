@@ -5,6 +5,7 @@
  */
 
 import type { AttachmentMoveCandidate } from "./pendingReviews";
+import type { PreservedAttachmentSnapshot } from "./preservedAttachmentInventory";
 
 export interface ZoteroCreator {
 	firstName?: string;
@@ -97,7 +98,9 @@ export interface LitNoteOpenPathRequest {
 export interface LitNoteSyncRequest {
 	action: "sync" | "update" | "review-sync" | "bulk-review-sync" | "review-recheck" | "review-recover";
 	data: ZoteroItemPayload[];
+	preservationInventory?: boolean;
 	automaticAttachmentPaths?: Array<{ itemkey: string; sourcePath: string; destinationPath: string; archivePath?: string; archiveDirectory?: string }>;
+	repairRecovery?: boolean;
 }
 
 export interface LitNoteApplySyncRequest {
@@ -148,6 +151,7 @@ export interface LitNoteAttachmentMoveCompleteRequest {
 	action: "attachment-move-complete" | "attachment-repair-complete";
 	data: [ZoteroItemPayload];
 	repairId?: string;
+	preservationInventory?: boolean;
 	automaticAttachment?: boolean;
 	moved: Array<{ itemkey?: string; from: string; to: string; oldKey?: string; newKey?: string; archivePath?: string; archiveDirectory?: string; trashed?: boolean; preservedSource?: boolean; sourceMissing?: boolean; copied?: boolean; referenceCheckFailed?: boolean }>;
 	linked?: Array<{ path: string; newKey: string }>;
@@ -179,7 +183,12 @@ export interface LitNoteFillLibraryURIRequest {
 	notes: Array<{ notePath: string; itemkey: string; libraryURI: string }>;
 }
 
-export type LitNoteRequest = LitNoteFillLibraryURIRequest | LitNoteCleanupIndicatorRequest | LitNoteCreateRequest | LitNoteOpenRequest | LitNoteOpenPathRequest | LitNoteSyncRequest | LitNoteApplySyncRequest | LitNoteCheckAttachmentBaseRequest | LitNoteReviewFailureRequest | LitNoteInitialReviewScanStartRequest | LitNoteInitialReviewScanEndRequest | LitNoteUncertainReviewRequest | LitNoteAttachmentMoveCompleteRequest | LitNoteAttachmentRepairPrepareRequest | LitNoteBulkLibraryRequest | LitNoteItemTrashCompleteRequest;
+export interface LitNotePreservationRequest {
+	action: "collect-preserved-attachments" | "set-preserved-attachment-inventory" | "remove-preserved-attachments";
+	snapshots?: PreservedAttachmentSnapshot[];
+}
+
+export type LitNoteRequest = LitNotePreservationRequest | LitNoteFillLibraryURIRequest | LitNoteCleanupIndicatorRequest | LitNoteCreateRequest | LitNoteOpenRequest | LitNoteOpenPathRequest | LitNoteSyncRequest | LitNoteApplySyncRequest | LitNoteCheckAttachmentBaseRequest | LitNoteReviewFailureRequest | LitNoteInitialReviewScanStartRequest | LitNoteInitialReviewScanEndRequest | LitNoteUncertainReviewRequest | LitNoteAttachmentMoveCompleteRequest | LitNoteAttachmentRepairPrepareRequest | LitNoteBulkLibraryRequest | LitNoteItemTrashCompleteRequest;
 
 export type LitNoteItemStatus =
 	| "created"
@@ -205,6 +214,7 @@ export interface LitNoteItemResult {
 	needsAttachmentCheck?: boolean;
 	deferUntilChanged?: boolean;
 	automaticRecoveryPending?: boolean;
+	preservation?: PreservedAttachmentSnapshot;
 }
 
 export interface LitNoteResponse {
@@ -212,6 +222,9 @@ export interface LitNoteResponse {
 	initialReviewScan?: { scanId: string; status: "pending" | "complete" | "paused" | "error"; error?: string; recoveryOnly?: true };
 	retryable?: boolean;
 	success: boolean;
+	snapshots?: PreservedAttachmentSnapshot[];
+	removed?: number;
+	errors?: string[];
 	relationship?: "unset" | "inside" | "outside";
 	vaultPath?: string;
 	citekeys?: string[];

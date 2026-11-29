@@ -14,6 +14,8 @@ import type { AttachmentReviewRow, CitekeyConflictDetails, DecisionButton, NoteD
 } from "./decisionModal";
 import { getLitNoteFiles } from "commons/litnote";
 import { DUPLICATE_NOTES_REASON, matchingLitNotes } from "./duplicateNotes";
+import { preservedCopiesForNote } from "./preservedAttachmentInventory";
+import type { PreservedAttachmentSnapshot } from "./preservedAttachmentInventory";
 import { getMainWindow } from "commons/workspace";
 import { setTimeoutIn } from "commons/windows";
 import type { ZoteroItemPayload } from "./types";
@@ -274,12 +276,17 @@ export async function syncLitNote(
 	const fm = app.metadataCache.getFileCache(file)?.frontmatter;
 	const noteKey = typeof fm?.citekey === "string" ? fm.citekey.trim() : "";
 	const preservedAttachmentKeys = new Set<string>();
-	const preservedCopies: unknown[] =
+	const legacyPreservedCopies: unknown = fm?.zotero_attachment_preserved_copies;
+	const preservedCopies: unknown[] = [
+		...preservedCopiesForNote(item.itemkey, item.libraryURI),
+		...(
 		fm?.zotero_item_key === item.itemkey &&
 		fm?.zotero_library_uri === item.libraryURI &&
-		Array.isArray(fm.zotero_attachment_preserved_copies)
-			? fm.zotero_attachment_preserved_copies
-			: [];
+		Array.isArray(legacyPreservedCopies)
+			? legacyPreservedCopies as unknown[]
+			: []
+		),
+	];
 	for (const copy of preservedCopies) {
 		if (!copy || typeof copy !== "object") continue;
 		const { sourceKey, linkedKey, sourcePath, destinationPath, sha256 } = copy as Record<
@@ -1518,7 +1525,6 @@ export async function syncLitNote(
 }
 
 export const MISMATCH_PROPERTY = "zotero_note_file_mismatch";
-const PRESERVED_ATTACHMENT_KEYS_PROPERTY = "zotero_attachment_preserved_keys";
 export const PRESERVED_ATTACHMENT_COPIES_PROPERTY = "zotero_attachment_preserved_copies";
 type PreservedCopy = {
 	sourceKey: string;
@@ -1531,33 +1537,26 @@ type PreservedCopy = {
 	resourceSha256?: string;
 };
 
-async function recordPreservedCopies(
-	app: App,
+type UnverifiedPreservedCopy = {
+	sourceKey: string;
+	sourcePath: string;
+	originalPath?: string;
+	destinationPath: string;
+	resourcesOnly?: true;
+	unverified: true;
+};
+
+function preservationSnapshot(
 	file: TFile,
-	copies: PreservedCopy[]
-): Promise<void> {
-	if (!copies.length) return;
-	await app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
-		const existingKeys = Array.isArray(fm[PRESERVED_ATTACHMENT_KEYS_PROPERTY])
-			? fm[PRESERVED_ATTACHMENT_KEYS_PROPERTY].filter(
-					(key): key is string => typeof key === "string"
-				)
-			: [];
-		const existingCopies: unknown[] = Array.isArray(fm[PRESERVED_ATTACHMENT_COPIES_PROPERTY])
-			? fm[PRESERVED_ATTACHMENT_COPIES_PROPERTY]
-			: [];
-		const replaced = new Set(copies.map((copy) => copy.sourceKey));
-		fm[PRESERVED_ATTACHMENT_KEYS_PROPERTY] = [...new Set([...existingKeys, ...replaced])];
-		fm[PRESERVED_ATTACHMENT_COPIES_PROPERTY] = [
-			...existingCopies.filter(
-				(copy) =>
-					!copy ||
-					typeof copy !== "object" ||
-					!replaced.has(String((copy as Record<string, unknown>).sourceKey))
-			),
-			...copies,
-		];
-	});
+	item: ZoteroItemPayload,
+	copies: Array<PreservedCopy | UnverifiedPreservedCopy>
+): PreservedAttachmentSnapshot | undefined {
+	if (!copies.length) return undefined;
+	return {
+		notePath: file.path, itemkey: item.itemkey, libraryURI: item.libraryURI,
+		preservedKeys: [...new Set(copies.map((copy) => copy.sourceKey))],
+		preservedCopies: copies,
+	};
 }
 
 export async function recordRecoveredAutomaticAttachments(
@@ -1570,15 +1569,28 @@ export async function recordRecoveredAutomaticAttachments(
 		destinationPath: string;
 		archivePath?: string;
 		archiveDirectory?: string;
-	}>
-): Promise<void> {
+	}>,
+	allowPreservedSource = false
+): Promise<PreservedAttachmentSnapshot | undefined> {
 	if (!(app.vault.adapter instanceof FileSystemAdapter))
 		throw new Error("The vault path is unavailable.");
 	const root = app.vault.adapter.getBasePath();
-	const copies: PreservedCopy[] = [];
+	const copies: Array<PreservedCopy | UnverifiedPreservedCopy> = [];
 	for (const entry of paths) {
-		const samePath = (a: string, b: string): boolean =>
-			path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+		if (!path.isAbsolute(entry.sourcePath) || !path.isAbsolute(entry.destinationPath) ||
+			(entry.archivePath && !path.isAbsolute(entry.archivePath)) ||
+			(entry.archiveDirectory && !path.isAbsolute(entry.archiveDirectory)))
+			throw new Error("The recovered attachment paths are invalid.");
+		const relative = path.relative(root, entry.destinationPath);
+		if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
+			throw new Error("The recovered attachment destination is outside the vault.");
+		const samePath = (a: string, b: string): boolean => {
+			const first = path.resolve(a), second = path.resolve(b);
+			return process.platform === "win32" ? first.toLowerCase() === second.toLowerCase() : first === second;
+		};
+		const sourceStillAttached = allowPreservedSource && item.attachments?.some((current) =>
+			current.itemkey === entry.itemkey && typeof current.path === "string" && samePath(current.path, entry.sourcePath)
+		);
 		const attachments =
 			item.attachments?.filter(
 				(current) =>
@@ -1587,36 +1599,31 @@ export async function recordRecoveredAutomaticAttachments(
 					samePath(current.path, entry.destinationPath) &&
 					(entry.archivePath ||
 						entry.archiveDirectory ||
-						current.itemkey === entry.itemkey)
+						current.itemkey === entry.itemkey ||
+						sourceStillAttached)
 			) ?? [];
-		if (
-			(entry.archivePath || entry.archiveDirectory) &&
-			item.attachments?.some((current) => current.itemkey === entry.itemkey)
-		)
-			continue;
+		if (attachments.length > 1) throw new Error("The recovered attachment destination is ambiguous.");
 		const attachment = attachments.length === 1 ? attachments[0] : undefined;
 		if (
 			!attachment?.path ||
 			!attachment.itemkey ||
-			!path.isAbsolute(entry.sourcePath) ||
-			!path.isAbsolute(entry.destinationPath) ||
-			(entry.archivePath && !path.isAbsolute(entry.archivePath))
-		)
+			((entry.archivePath || entry.archiveDirectory) && item.attachments?.some((current) => current.itemkey === entry.itemkey))
+		) {
+			if (entry.archivePath || entry.archiveDirectory || allowPreservedSource) copies.push({
+				sourceKey: entry.itemkey,
+				sourcePath: entry.archivePath ?? entry.archiveDirectory ?? entry.sourcePath,
+				...(entry.archivePath || entry.archiveDirectory ? { originalPath: entry.sourcePath } : {}),
+				destinationPath: entry.destinationPath,
+				...(entry.archiveDirectory ? { resourcesOnly: true as const } : {}),
+				unverified: true,
+			});
 			continue;
+		}
 		if (
 			!samePath(attachment.path, entry.destinationPath) ||
 			samePath(entry.sourcePath, entry.destinationPath)
 		)
 			continue;
-		const relative = path.relative(root, entry.destinationPath);
-		if (
-			!relative ||
-			relative === ".." ||
-			relative.startsWith(`..${path.sep}`) ||
-			path.isAbsolute(relative)
-		) {
-			throw new Error("The recovered attachment destination is outside the vault.");
-		}
 		if (entry.archiveDirectory) {
 			copies.push({
 				sourceKey: entry.itemkey,
@@ -1643,7 +1650,7 @@ export async function recordRecoveredAutomaticAttachments(
 			sha256: await attachmentFingerprint(entry.destinationPath),
 		});
 	}
-	await recordPreservedCopies(app, file, copies);
+	return preservationSnapshot(file, item, copies);
 }
 const MISMATCH_PREFIX = "==🔴Zotero/note attachment mismatch:";
 
@@ -1717,7 +1724,7 @@ export async function finishAttachmentMove(
 		referenceCheckFailed?: boolean;
 	}> = [],
 	repairSnapshot?: string
-): Promise<{ trashed: string[] }> {
+): Promise<{ trashed: string[]; preservation?: PreservedAttachmentSnapshot }> {
 	const notes = getLitNoteFiles(app, settings.litNotesFolder).filter((note) => {
 		const fm = app.metadataCache.getFileCache(note)?.frontmatter;
 		return fm?.zotero_item_key === item.itemkey && fm?.zotero_library_uri === item.libraryURI;
@@ -1920,7 +1927,6 @@ export async function finishAttachmentMove(
 			throw new Error(`The copied attachment could not be recorded: ${source.to}`);
 		}
 	}
-	await recordPreservedCopies(app, file, preservedCopies);
 	if (preservedSources.length && !candidate.automatic) {
 		const copied = preservedSources
 			.filter((source) => source.copied)
@@ -1960,5 +1966,5 @@ export async function finishAttachmentMove(
 			trashed.push(target);
 		}
 	}
-	return { trashed };
+	return { trashed, preservation: preservationSnapshot(file, item, preservedCopies) };
 }

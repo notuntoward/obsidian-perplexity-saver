@@ -23,6 +23,7 @@ import { tmpdir } from "os";
 import type { ZoteroItemPayload } from "../../src/litNote/types";
 import * as Obsidian from "obsidian";
 import { verifyAttachmentCopy } from "../../src/litNote/attachmentMove";
+import { setPreservedAttachmentInventory } from "../../src/litNote/preservedAttachmentInventory";
 
 const createdNotices = (
 	Obsidian as unknown as {
@@ -174,7 +175,10 @@ function makeServerSettings() {
 async function post(app: any, bodyObj: any, settings?: any) {
 	const requestSettings = settings ?? { litNotesFolder: FOLDER };
 	startLitNoteServer(app, requestSettings);
-	const req = createMockReq("POST", "/lit-note", bodyObj);
+	const needsInventory = ["review-recover", "attachment-move-complete", "attachment-repair-complete"].includes(bodyObj.action);
+	const req = createMockReq("POST", "/lit-note", needsInventory
+		? { preservationInventory: true, ...bodyObj }
+		: bodyObj);
 	const { res, endPromise } = createMockRes();
 	requestHandler(req, res);
 	await endPromise;
@@ -184,7 +188,7 @@ async function post(app: any, bodyObj: any, settings?: any) {
 async function getReviews(app: any) {
 	startLitNoteServer(app, { litNotesFolder: FOLDER });
 	const { res, endPromise } = createMockRes();
-	requestHandler(createMockReq("GET", "/lit-note-review-requests?bulk=1", {}), res);
+	requestHandler(createMockReq("GET", "/lit-note-review-requests?bulk=1&preservation=1", {}), res);
 	await endPromise;
 	return JSON.parse((res.end as any).mock.calls[0][0]);
 }
@@ -192,6 +196,7 @@ async function getReviews(app: any) {
 describe("Lit Note Server", () => {
 	beforeEach(() => {
 		setReviewListener();
+		setPreservedAttachmentInventory([]);
 		clearReviews();
 		vi.clearAllMocks();
 		vi.mocked(askNoteDecision).mockResolvedValue("overwrite");
@@ -616,10 +621,12 @@ describe("Lit Note Server", () => {
 		app.vault.read = vi.fn().mockResolvedValue("unchanged note");
 		vi.mocked(syncLitNote).mockResolvedValueOnce({ citekey: "key", status: "error", snapshot: "unchanged note", attachmentMove: candidate,
 		});
+		const preservation = { notePath, itemkey: "ABC", libraryURI: "library", preservedCopies: [{ sourcePath: "original" }] };
+		vi.mocked(recordRecoveredAutomaticAttachments).mockResolvedValueOnce(preservation).mockResolvedValueOnce(preservation);
 		const request = { action: "review-recover", data: [item], automaticAttachmentPaths: [] };
-		expect((await post(app, request)).results).toMatchObject([{ status: "pending-review", automaticRecoveryPending: true },
+		expect((await post(app, request)).results).toMatchObject([{ status: "pending-review", automaticRecoveryPending: true, preservation },
 		]);
-		expect((await post(app, request)).results).toMatchObject([{ status: "pending-review", automaticRecoveryPending: true },
+		expect((await post(app, request)).results).toMatchObject([{ status: "pending-review", automaticRecoveryPending: true, preservation },
 		]);
 		expect(syncLitNote).toHaveBeenCalledTimes(1);
 	});
@@ -940,6 +947,8 @@ describe("Lit Note Server", () => {
 		const linked = [{ path: path.join(base, "notes.txt"), newKey: "NEW3" }];
 		const { finishAttachmentMove } = await import("../../src/litNote/syncLitNote");
 		vi.mocked(finishAttachmentMove).mockClear();
+		const preservation = { notePath: "lit/note.md", itemkey: "ABC", libraryURI: "library", preservedCopies: [{ sourcePath: "original" }] };
+		vi.mocked(finishAttachmentMove).mockResolvedValueOnce({ trashed: [], preservation });
 
 		queueReview(item, "Zotero attachment is outside the Obsidian vault", "lit/note.md", undefined, undefined, candidate);
 		requestAttachmentBatch([{ key: reviewKey(item), candidate }], "newest");
@@ -955,6 +964,7 @@ describe("Lit Note Server", () => {
 		const result = await post(app, { action: "attachment-move-complete", data: [item], moved, linked,
 		});
 		expect(result.results[0].status).toBe("updated");
+		expect(result.results[0].preservation).toEqual(preservation);
 		expect(finishAttachmentMove).toHaveBeenCalledWith(
 			app,
 			{ litNotesFolder: "lit/lit_notes" },
@@ -1512,6 +1522,29 @@ describe("Lit Note Server", () => {
 		expect((await getRequests("/lit-note-review-requests?bulk=1")).requests).toEqual([
 			{ itemkey: "ABC", libraryURI: "library", operation: "library-uri" },
 		]);
+	});
+
+	it("does not offer attachment moves to a companion without preservation support", async () => {
+		const { app } = makeApp();
+		const item = { title: "Work", citekey: "key", itemkey: "ABC", libraryURI: "library" };
+		const candidate = {
+			baseDirectory: "vault", attachments: [], linkNoteFiles: [], trashNoteFiles: [], extras: [],
+		};
+		queueReview(item, "Attachment links differ", "note.md", undefined, undefined, candidate);
+		requestAttachmentBatch([{ key: reviewKey(item), candidate }], "newest");
+		startLitNoteServer(app, { litNotesFolder: FOLDER } as any);
+		const getRequests = async (url: string) => {
+			const { res, endPromise } = createMockRes();
+			void requestHandler(createMockReq("GET", url, {}), res);
+			await endPromise;
+			return JSON.parse(res.end.mock.calls[0][0] as string);
+		};
+		expect(await getRequests("/lit-note-review-requests?bulk=1")).toMatchObject({
+			success: false, error: expect.stringContaining("Update the Zotero companion"),
+		});
+		expect(await getRequests("/lit-note-review-requests?bulk=1&preservation=1")).toMatchObject({
+			success: true, requests: [{ itemkey: "ABC", operation: "attachment-move" }],
+		});
 	});
 
 	it("offers the URI group for an automatic attachment review with a missing library", async () => {
@@ -2285,6 +2318,50 @@ describe("Lit Note Server", () => {
 		requestHandler(req, res);
 		await endPromise;
 		expect(res.writeHead.mock.calls[0][0]).toBe(403);
+		expect(app.fileManager.processFrontMatter).not.toHaveBeenCalled();
+	});
+
+	it("collects preserved properties and removes them only after inventory and identity rechecks", async () => {
+		const notePath = `${FOLDER}/paper.md`;
+		const { app } = makeApp([notePath]);
+		const fm: Record<string, unknown> = {
+			zotero_item_key: "KEY", zotero_library_uri: "library",
+			zotero_attachment_preserved_keys: ["OLD"], zotero_attachment_preserved_copies: ["sourcePath: local"], title: "Keep",
+		};
+		app.vault.read = vi.fn(async () => "---\nzotero_item_key: KEY\nzotero_library_uri: library\nzotero_attachment_preserved_keys: [OLD]\nzotero_attachment_preserved_copies:\n  - sourcePath: local\ntitle: Keep\n---\n");
+		app.fileManager.processFrontMatter = vi.fn(async (_file: TFile, callback: (current: Record<string, unknown>) => void) => callback(fm));
+		const collected = await post(app, { action: "collect-preserved-attachments" });
+		expect(collected.success).toBe(true);
+		expect(collected.snapshots).toEqual([{ notePath, itemkey: "KEY", libraryURI: "library", preservedKeys: ["OLD"], preservedCopies: ["sourcePath: local"] }]);
+		await post(app, { action: "set-preserved-attachment-inventory", snapshots: collected.snapshots });
+		fm.zotero_library_uri = "changed";
+		const changed = await post(app, { action: "remove-preserved-attachments", snapshots: collected.snapshots });
+		expect(changed).toMatchObject({ success: false, removed: 0 });
+		expect(fm.zotero_attachment_preserved_keys).toEqual(["OLD"]);
+		fm.zotero_library_uri = "library";
+		const removed = await post(app, { action: "remove-preserved-attachments", snapshots: collected.snapshots });
+		expect(removed).toEqual({ success: true, removed: 1, errors: [] });
+		expect(fm).toEqual({ zotero_item_key: "KEY", zotero_library_uri: "library", title: "Keep" });
+	});
+
+	it("scans only direct children of the configured literature notes folder", async () => {
+		const notePath = `${FOLDER}/paper.md`;
+		const { app } = makeApp([notePath, "elsewhere/bad.md", `${FOLDER}/nested/bad.md`]);
+		app.vault.read = vi.fn(async (file: TFile) => {
+			if (file.path !== notePath) throw new Error("Unrelated malformed note");
+			return "---\nzotero_attachment_preserved_keys: [OLD]\n---\n";
+		});
+		const collected = await post(app, { action: "collect-preserved-attachments" });
+		expect(collected).toMatchObject({ success: true, snapshots: [{ notePath, preservedKeys: ["OLD"] }] });
+		expect(app.vault.read).toHaveBeenCalledTimes(1);
+	});
+
+	it("refuses to remove preservation data that is not in the supplied inventory", async () => {
+		const notePath = `${FOLDER}/paper.md`;
+		const { app } = makeApp([notePath]);
+		await post(app, { action: "set-preserved-attachment-inventory", snapshots: [] });
+		const result = await post(app, { action: "remove-preserved-attachments", snapshots: [{ notePath, preservedKeys: ["OLD"] }] });
+		expect(result).toMatchObject({ success: false, removed: 0 });
 		expect(app.fileManager.processFrontMatter).not.toHaveBeenCalled();
 	});
 

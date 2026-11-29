@@ -6,6 +6,7 @@ import { tmpdir } from "os";
 import path from "path";
 import { finishAttachmentMove, MISMATCH_PROPERTY, recordRecoveredAutomaticAttachments, syncLitNote,
 } from "../../src/litNote/syncLitNote";
+import { resetPreservedAttachmentInventory, setPreservedAttachmentInventory } from "../../src/litNote/preservedAttachmentInventory";
 import { createdNotices } from "../__mocks__/obsidian";
 import type { ZoteroItemPayload } from "../../src/litNote/types";
 import type { AttachmentReviewRow, DecisionButton, NoteDecision,
@@ -91,6 +92,7 @@ function fixture(legacy = false) {
 
 const temporaryAttachmentFolders: string[] = [];
 afterEach(async () => {
+	resetPreservedAttachmentInventory();
 	for (const folder of temporaryAttachmentFolders.splice(0)) {
 		await unlink(path.join(folder, "old.pdf"));
 		await unlink(path.join(folder, "new.pdf"));
@@ -196,45 +198,43 @@ describe("literature note reconciliation", () => {
 				sourcePath: source, destinationPath: destination, resolution: "keep-note",
 			});
 			f.item.attachments![0].path = destination;
-			await finishAttachmentMove(f.app, { litNotesFolder: "lit" }, f.item, planned.attachmentMove!, [{
+			const finished = await finishAttachmentMove(f.app, { litNotesFolder: "lit" }, f.item, planned.attachmentMove!, [{
 				itemkey: "ATT", from: source, to: destination, newKey: "ATT",
 			},
 				], planned.snapshot);
-			expect(f.fm.zotero_attachment_preserved_copies).toMatchObject([{
+			expect(finished.preservation?.preservedCopies).toMatchObject([{
 				sourceKey: "ATT", linkedKey: "ATT", sourcePath: source, destinationPath: destination,
 			},
 			]);
-			f.fm.zotero_attachment_preserved_copies = [];
-			await recordRecoveredAutomaticAttachments(f.app, f.file, f.item, [
+			const recovered = await recordRecoveredAutomaticAttachments(f.app, f.file, f.item, [
 				{ itemkey: "ATT", sourcePath: source, destinationPath: destination },
 				{ itemkey: "NOT-MOVED", sourcePath: source, destinationPath: destination },
 			]);
-			expect(f.fm.zotero_attachment_preserved_copies).toMatchObject([{
+			expect(recovered?.preservedCopies).toMatchObject([{
 				sourceKey: "ATT", linkedKey: "ATT", sourcePath: source, destinationPath: destination,
 			},
 			]);
 			const archive = path.join(root, "archive.pdf");
 			await writeFile(archive, "original Zotero file");
-			f.fm.zotero_attachment_preserved_copies = [];
 			f.item.attachments![0].itemkey = "NEW";
-			await finishAttachmentMove(f.app, { litNotesFolder: "lit" }, f.item, planned.attachmentMove!, [{
+			const archived = await finishAttachmentMove(f.app, { litNotesFolder: "lit" }, f.item, planned.attachmentMove!, [{
 				itemkey: "ATT", from: source, to: destination, newKey: "NEW", archivePath: archive,
 			},
 				]);
-			expect(f.fm.zotero_attachment_preserved_copies).toMatchObject([{
+			expect(archived.preservation?.preservedCopies).toMatchObject([{
 				sourceKey: "ATT", linkedKey: "NEW", sourcePath: archive, originalPath: source, destinationPath: destination,
 			},
 			]);
-			f.fm.zotero_attachment_preserved_copies = [];
 			await unlink(source);
-			await recordRecoveredAutomaticAttachments(f.app, f.file, f.item, [
+			const recoveredArchive = await recordRecoveredAutomaticAttachments(f.app, f.file, f.item, [
 				{ itemkey: "ATT", sourcePath: source, destinationPath: destination, archivePath: archive,
 				},
 			]);
-			expect(f.fm.zotero_attachment_preserved_copies).toMatchObject([{
+			expect(recoveredArchive?.preservedCopies).toMatchObject([{
 				sourceKey: "ATT", linkedKey: "NEW", sourcePath: archive, originalPath: source, destinationPath: destination,
 			},
 			]);
+			expect(f.fm.zotero_attachment_preserved_copies).toBeUndefined();
 			expect((await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { prepareOnly: true,
 					})).status).toBe("skipped");
 			expect(prompt).not.toHaveBeenCalled();
@@ -287,24 +287,24 @@ describe("literature note reconciliation", () => {
 			f.item.attachments![0].path = destination;
 			f.item.attachments![0].mode = "linked";
 			if (resources) f.item.attachments![0].itemkey = "NEW";
-			await finishAttachmentMove(f.app, { litNotesFolder: "lit" }, f.item, planned.attachmentMove!, resources ? [{
+			const finished = await finishAttachmentMove(f.app, { litNotesFolder: "lit" }, f.item, planned.attachmentMove!, resources ? [{
 				itemkey: "ATT", from: source, to: destination, newKey: "NEW", archiveDirectory,
 			},
 							] : [], planned.snapshot);
 			if (resources) {
-				expect(f.fm.zotero_attachment_preserved_copies).toMatchObject([{
+				expect(finished.preservation?.preservedCopies).toMatchObject([{
 					sourceKey: "ATT", linkedKey: "NEW", sourcePath: archiveDirectory, originalPath: source,
 					resourcesOnly: true, resourceSha256: expect.stringMatching(/^[a-f0-9]{64}$/),
 				},
 					]);
-				f.fm.zotero_attachment_preserved_copies = [];
-				await recordRecoveredAutomaticAttachments(f.app, f.file, f.item, [{
+				const recovered = await recordRecoveredAutomaticAttachments(f.app, f.file, f.item, [{
 					itemkey: "ATT", sourcePath: source, destinationPath: destination, archiveDirectory,
 				},
 					]);
-				expect(f.fm.zotero_attachment_preserved_copies).toMatchObject([{ resourcesOnly: true },
+				expect(recovered?.preservedCopies).toMatchObject([{ resourcesOnly: true },
 					]);
-			} else expect(f.fm.zotero_attachment_preserved_copies).toBeUndefined();
+			} else expect(finished.preservation).toBeUndefined();
+			expect(f.fm.zotero_attachment_preserved_copies).toBeUndefined();
 			expect((await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { prepareOnly: true })).status).toBe("skipped");
 			expect(prompt).not.toHaveBeenCalled();
 		} finally {
@@ -370,7 +370,7 @@ describe("literature note reconciliation", () => {
 						},
 					], snapshot);
 			if (resolves) {
-				await expect(operation).resolves.toEqual({ trashed: [] });
+				await expect(operation).resolves.toMatchObject({ trashed: [] });
 				expect(f.getBody()).toContain("[[attachments/new.pdf|PDF]]");
 			} else {
 				await expect(operation).rejects.toThrow("The note does not link to the copied attachment");
@@ -529,7 +529,7 @@ describe("literature note reconciliation", () => {
 				},
 			];
 
-			await finishAttachmentMove(
+			const finished = await finishAttachmentMove(
 				f.app,
 				{ litNotesFolder: "lit" },
 				f.item,
@@ -552,12 +552,27 @@ describe("literature note reconciliation", () => {
 			);
 
 			expect(f.getBody()).toContain("[[attachments/new.pdf|PDF]]");
-			expect(f.fm.zotero_attachment_preserved_keys).toEqual(["ATT-SOURCE"]);
-			expect(f.fm.zotero_attachment_preserved_copies).toEqual([{
+			expect(f.fm.zotero_attachment_preserved_keys).toBeUndefined();
+			expect(f.fm.zotero_attachment_preserved_copies).toBeUndefined();
+			expect(finished.preservation?.preservedKeys).toEqual(["ATT-SOURCE"]);
+			expect(finished.preservation?.preservedCopies).toEqual([{
 				sourceKey: "ATT-SOURCE", linkedKey: "ATT-COPY", sourcePath, destinationPath,
 				sha256: createHash("sha256").update("PDF fixture").digest("hex"),
 			},
 			]);
+			if (!finished.preservation) throw new Error("Missing preservation snapshot");
+			setPreservedAttachmentInventory([finished.preservation]);
+			const paths = [{ itemkey: "ATT-SOURCE", sourcePath, destinationPath }];
+			const recovered = await recordRecoveredAutomaticAttachments(f.app, f.file, f.item, paths, true);
+			expect(recovered?.preservedCopies).toMatchObject([{
+				sourceKey: "ATT-SOURCE", linkedKey: "ATT-COPY", sourcePath, destinationPath,
+			}]);
+			const interrupted = await recordRecoveredAutomaticAttachments(f.app, f.file, {
+				...f.item, attachments: [f.item.attachments![0]],
+			}, paths, true);
+			expect(interrupted?.preservedCopies).toMatchObject([{
+				sourceKey: "ATT-SOURCE", sourcePath, destinationPath, unverified: true,
+			}]);
 			expect(createdNotices.at(-1)?.message).toContain(
 				"Copied new.pdf into the vault and linked the copies in Obsidian and Zotero."
 			);
@@ -589,10 +604,9 @@ describe("literature note reconciliation", () => {
 			expect((await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", vi.fn())).status).toBe("error");
 			await writeFile(sourcePath, "PDF fixture");
 			await writeFile(destinationPath, "PDF fixture");
-			const originalCopies = f.fm.zotero_attachment_preserved_copies;
-			f.fm.zotero_attachment_preserved_copies = [];
+			setPreservedAttachmentInventory([]);
 			expect((await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", vi.fn())).status).toBe("error");
-			f.fm.zotero_attachment_preserved_copies = originalCopies;
+			setPreservedAttachmentInventory([finished.preservation]);
 			const source = f.item.attachments![0];
 			const linked = f.item.attachments![1];
 			source.itemkey = "OTHER-SOURCE";

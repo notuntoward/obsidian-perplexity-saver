@@ -1,7 +1,10 @@
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { App } from "obsidian";
 import path from "path";
 import { createPreservedAttachmentsReport } from "../../src/litNote/preservedAttachmentsReport";
+import { resetPreservedAttachmentInventory, setPreservedAttachmentInventory } from "../../src/litNote/preservedAttachmentInventory";
+
+afterEach(() => resetPreservedAttachmentInventory());
 
 it("lists recorded originals without claiming they are safe to delete or overwriting an existing report", async () => {
 	const note = { path: "lit/paper.md" };
@@ -53,4 +56,27 @@ it("lists recorded originals without claiming they are safe to delete or overwri
 	expect(content.match(/An earlier repair used two Zotero attachments/g)).toHaveLength(1);
 	expect(content).toContain("1 recorded entry could not be displayed");
 	expect(openLinkText).toHaveBeenCalledWith(name, "", false);
+});
+
+it("reports local inventory even when the note has been renamed or removed", async () => {
+	const note = { path: "lit/renamed.md" };
+	const source = path.resolve("archive", "paper.pdf");
+	const destination = path.resolve("vault", "paper.pdf");
+	const create = vi.fn(async () => ({}));
+	setPreservedAttachmentInventory([
+		{ notePath: "lit/old.md", itemkey: "ITEM", libraryURI: "library", preservedCopies: [{ sourceKey: "OLD", linkedKey: "NEW", sourcePath: source, destinationPath: destination }] },
+		{ notePath: "lit/deleted.md", itemkey: "DELETED", libraryURI: "library", preservedCopies: [{ sourceKey: "OTHER", linkedKey: "OTHER", sourcePath: source, destinationPath: destination }] },
+	]);
+	const app = {
+		vault: { getAbstractFileByPath: () => null, getMarkdownFiles: () => [note], create },
+		metadataCache: { getFileCache: () => ({ frontmatter: { zotero_item_key: "ITEM", zotero_library_uri: "library" } }) },
+		fileManager: { generateMarkdownLink: () => "[[lit/renamed]]" },
+		workspace: { openLinkText: vi.fn() },
+	} as unknown as App;
+	await createPreservedAttachmentsReport(app);
+	const content = (create.mock.calls[0] as unknown as [string, string])[1];
+	expect(content).toContain("[[lit/renamed]]");
+	expect(content).toContain("lit/deleted.md");
+	expect(content).toContain(source);
+	expect(content).not.toContain("inventory is unavailable");
 });
