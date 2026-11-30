@@ -231,6 +231,33 @@ describe("Direct exporter controls ported from the Complexity workflow", () => {
     expect(click).not.toHaveBeenCalled();
   });
 
+  it.each(["completion", "timeout"])("closes a lingering native menu on %s before revealing it", async (outcome) => {
+    nativeMenu();
+    const trigger = document.querySelector<HTMLButtonElement>('button[aria-label="Session options"]')!;
+    trigger.click();
+    const menu = document.querySelector<HTMLElement>('[role="menu"]')!;
+    const item = menu.querySelector<HTMLElement>('[role="menuitem"]')!;
+    item.onclick = vi.fn();
+    const escape = vi.fn((event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        expect(document.body.classList.contains("pplx-export-menu-hidden")).toBe(true);
+        menu.remove();
+        trigger.setAttribute("aria-expanded", "false");
+      }
+    });
+    menu.addEventListener("keydown", escape);
+    const api = load();
+    await api.exportFullThread();
+    expect(menu.isConnected).toBe(true);
+    if (outcome === "timeout") await vi.advanceTimersByTimeAsync(60000);
+    else api.finishExport(api.beginExport());
+    expect(escape).toHaveBeenCalledOnce();
+    expect(menu.isConnected).toBe(false);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.body.classList.contains("pplx-export-menu-hidden")).toBe(false);
+    expect(button().disabled).toBe(false);
+  });
+
   it("supports a thread options trigger on legacy search routes", async () => {
     const selected = nativeMenu();
     document.querySelector('button[aria-label="Session options"]')!.setAttribute("aria-label", "Thread options");

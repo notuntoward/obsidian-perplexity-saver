@@ -293,7 +293,16 @@ it on narrow screens, and is hidden outside conversation pages. Compact,
 theme-aware status messages retain progress/success/error indicators.
 Repeated clicks are blocked while an export is pending. Missing menus and
 failed exports restore the button for retry; a 60-second timeout prevents a
-stuck busy state. Navigating away cancels the pending capture before clipboard
+stuck busy state. Version 8.28 also closes a lingering native export menu on
+completion or timeout and repairs native code fences and restarted list numbering
+in verified prose answers, including answers with citations. Actual code blocks
+are preserved, and changed answer text or sources still fail verification.
+The browser's own downloads popup is separate and must be closed manually.
+Version 8.29 excludes citation-like text in fenced examples and inline code from
+source validation; real citations outside code still require matching sources.
+Footnote definitions pasted into a prompt are also kept separate from the
+answer's verified source list.
+Navigating away cancels the pending capture before clipboard
 writing. Native menu selection and download interception still work separately.
 Use version 8.13 or later: it fixes a missing download-blob registry in 8.12
 that caused the "Could not process export" error and prevented busy-state cleanup.

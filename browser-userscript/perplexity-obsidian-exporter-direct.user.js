@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Perplexity → Obsidian Markdown Exporter (Direct & Robust)
 // @namespace    scott-otterson-obsidian-export-direct
-// @version      8.27
+// @version      8.29
 // @description  One-click Perplexity Markdown capture for Obsidian, with full session prompts and verified responses/sources. No Complexity extension required.
 // @match        https://www.perplexity.ai/*
 // @match        https://perplexity.ai/*
@@ -1349,10 +1349,12 @@
     ), true);
   }
 
-  function sessionMarkdownMarkers(text) {
+  function sessionMarkdownMarkers(text, ignoreFences = false) {
     const separators = [];
     const definitions = [];
+    const references = [];
     let fence = null;
+    let inlineCode = null;
     for (const match of text.matchAll(/[^\n]+(?:\n|$)|\n/g)) {
       const line = match[0].trimEnd();
       const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
@@ -1361,7 +1363,7 @@
         else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
         continue;
       }
-      if (fence) continue;
+      if (fence && !ignoreFences) continue;
       if (/^ {0,3}---[ \t]*$/.test(line)) {
         separators.push({ start: match.index, end: match.index + match[0].length });
       }
@@ -1371,8 +1373,20 @@
         start: match.index, end: match.index + match[0].length,
         turn: Number(definition[1]), number: Number(definition[2]), value: definition[3],
       });
+      if (definition) continue;
+      for (const ref of line.matchAll(/`+|(?<![!\\])\[\^(\d+)_(\d+)\]|(?<![!\\])\[(\d+)\]/g)) {
+        if (ref[0][0] === "`") {
+          if (!inlineCode) inlineCode = ref[0];
+          else if (inlineCode === ref[0]) inlineCode = null;
+        } else if (!inlineCode) {
+          references.push({
+            text: ref[0], turn: ref[1] ? Number(ref[1]) : null,
+            number: Number(ref[2] || ref[3]),
+          });
+        }
+      }
     }
-    return { separators, definitions };
+    return { separators, definitions, references };
   }
 
   // Perplexity's native Markdown and its structured data can spell the same
@@ -1416,7 +1430,17 @@
       if (reasons) reasons.push({ reason, ...details });
       return null;
     };
-    const { definitions } = sessionMarkdownMarkers(chunk);
+    // Native export can fence prose and restart lists even in cited answers.
+    // Only repair those artifacts when the structured answer has no code blocks.
+    const ignoreFences =
+      !/^ {0,3}(?:`{3,}|~{3,})/m.test(turn.response) && !/^(?: {4}|\t)\S/m.test(turn.response);
+    const normalizeLists = ignoreFences || (turn.computer && !turn.sources.length);
+    const expected = sessionComparable(turn.response, normalizeLists, ignoreFences).stripped;
+    const whole = sessionComparable(chunk, normalizeLists, ignoreFences);
+    const answerIndex = expected ? whole.stripped.indexOf(expected) : -1;
+    const answerOffset = answerIndex < 0 ? 0 : whole.map[answerIndex];
+    // Pasted prompt footnotes are content, not this answer's source list.
+    const definitions = sessionMarkdownMarkers(chunk).definitions.filter((d) => d.start >= answerOffset);
     if (definitions.length !== turn.sources.length) {
       return fail("source-count", {
         nativeSources: definitions.length,
@@ -1462,11 +1486,7 @@
       .replace(/\$\$[ \t]*\n([^\n]+)\n\$\$(?=\[\^\d+_\d+\])/g, (block, label) =>
         turn.response.includes(`[${label}]`) && !turn.response.includes(block) ? `[${label}]` : block
       ).trim();
-    const normalizeLists = turn.computer && !turn.sources.length;
-    const ignoreFences = normalizeLists &&
-      !/^ {0,3}(?:`{3,}|~{3,})/m.test(turn.response) && !/^(?: {4}|\t)\S/m.test(turn.response);
     const actual = sessionComparable(body, normalizeLists, ignoreFences);
-    const expected = sessionComparable(turn.response, normalizeLists, ignoreFences).stripped;
     const start = actual.stripped.indexOf(expected);
     if (!expected) return fail("empty-answer");
     if (start < 0) {
@@ -1490,19 +1510,20 @@
     }
     if (actual.stripped.indexOf(expected, start + 1) !== -1) return fail("answer-repeated");
     const responseStart = body.lastIndexOf("\n", actual.map[start] - 1) + 1;
-    const response = body.slice(responseStart).trim();
+    let response = body.slice(responseStart).trim();
     if (sessionComparable(response, normalizeLists, ignoreFences).stripped !== expected) return fail("answer-line-start");
     if (turn.canceled && (response !== turn.response ||
         sessionComparable(body.slice(0, responseStart)).stripped !== sessionComparable(turn.prompt).stripped)) {
       return fail("canceled-prompt-mismatch");
     }
 
-    const references = [...response.matchAll(/\[\^(\d+)_(\d+)\]/g)];
-    const badRef = references.find((ref) => Number(ref[1]) !== number ||
-      !definitions.some((d) => d.number === Number(ref[2])));
-    if (badRef) return fail("citation-id", { ref: badRef[0], definitions: definitions.length });
-    const expectedCitations = new Set([...turn.response.matchAll(/\[(\d+)\]/g)].map((ref) => Number(ref[1])));
-    const actualCitations = new Set(references.map((ref) => Number(ref[2])));
+    const references = sessionMarkdownMarkers(response, ignoreFences).references.filter((ref) => ref.turn !== null);
+    const badRef = references.find((ref) => ref.turn !== number ||
+      !definitions.some((d) => d.number === ref.number));
+    if (badRef) return fail("citation-id", { ref: badRef.text, definitions: definitions.length });
+    const expectedCitations = new Set(sessionMarkdownMarkers(turn.response).references
+      .filter((ref) => ref.turn === null).map((ref) => ref.number));
+    const actualCitations = new Set(references.map((ref) => ref.number));
     // Native export also resolves named references such as [Publisher] into
     // footnotes. Those additional references are valid if their URLs were checked.
     const missing = [...expectedCitations].filter((citation) => !actualCitations.has(citation));
@@ -1511,6 +1532,14 @@
         missing: missing.slice(0, 12),
         present: [...actualCitations].slice(0, 12),
       });
+    }
+    if (ignoreFences) {
+      response = response.replace(/^ {0,3}(?:`{3,}|~{3,})[ \t]*(?:\n|$)/gm, "").trim();
+      const ordered = /^ {0,3}\d{1,9}[.)](?=[ \t])/gm;
+      const originalMarkers = [...turn.response.matchAll(ordered)];
+      if ([...response.matchAll(ordered)].length !== originalMarkers.length) return fail("list-structure");
+      let index = 0;
+      response = response.replace(ordered, () => originalMarkers[index++][0]);
     }
     const verifiedResponse = turn.computer && !turn.sources.length ? turn.response : cleanSessionCitationLabels(response, turn.response);
     return { prompt: turn.prompt, response: verifiedResponse, sources };
@@ -1833,6 +1862,15 @@
   function finishExport(run) {
     clearTimeout(run.timer);
     if (pendingExport !== run) return;
+    if (location.href === run.url) {
+      const item = findNativeMarkdownItem();
+      const trigger = findNativeMenuTrigger();
+      if (item || trigger?.getAttribute("aria-expanded") === "true") {
+        (item?.closest('[role="menu"]') || trigger).dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true })
+        );
+      }
+    }
     pendingExport = null;
     setExportMenuVisible(true);
     injectButton();
@@ -1881,9 +1919,6 @@
       if (!run.cancelled && location.href === run.url) item.click();
     } catch (err) {
       console.error("[PPLX Obsidian Exporter] One-click export failed:", err);
-      if (trigger?.getAttribute("aria-expanded") === "true") {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
-      }
       finishExport(run);
       showToast(err instanceof Error ? err.message : "Could not start native export. See Console.", "error");
     }

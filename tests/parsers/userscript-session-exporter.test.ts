@@ -232,6 +232,57 @@ describe("native session exports", () => {
     expect(output).toContain("[^1_1]: https://example.com/first");
   });
 
+  it("does not validate example citations inside fenced Markdown as live sources", () => {
+    const data = turns().slice(0, 2);
+    data[1] = {
+      ...data[1],
+      response: "A verified claim.[1]\n\n```markdown\n## Risks\nPrivate APIs can break [2][18].\n\n[^7_99]: Example definition, not a source.\n```\n\nEnd of answer.",
+      sources: Array.from({ length: 17 }, (_, i) => ({ url: `https://example.com/source-${i + 1}` })),
+    };
+    const native = nativeExport(data);
+    const api = load();
+    const output = api.annotateSessionConversation(native, data);
+    expect(output.warnings).toEqual([]);
+    expect(output.text).toContain("Private APIs can break [^2_2][^2_18].");
+    expect(output.text).toContain("[^7_99]: Example definition, not a source.");
+    expect([...output.text.matchAll(/^\[\^2_\d+\]:/gm)]).toHaveLength(17);
+    expect(() => api.annotateSessionConversation(native.replace("can break", "cannot break"), data)).toThrow(/verify/i);
+    expect(() => api.annotateSessionConversation(native.replace("A verified claim.[^2_1]", "A verified claim.[^2_18]"), data)).toThrow(/verify/i);
+  });
+
+  it("ignores inline code references without hiding real citations on the same line", () => {
+    const data = [{
+      ...turns()[0],
+      response: "Use `[18]` and ``[^7_99]`` as examples. A real claim.[1]\n\n``multi-line example\n[19]\nend``",
+    }];
+    const native = nativeExport(data);
+    const api = load();
+    const output = api.annotateSessionConversation(native, data);
+    expect(output.text).toContain("Use `[^1_18]` and ``[^7_99]`` as examples. A real claim.[^1_1]");
+    expect(output.text).toContain("``multi-line example\n[^1_19]\nend``");
+    expect(() => api.annotateSessionConversation(native.replace("A real claim.[^1_1]", "A real claim.[^1_18]"), data)).toThrow(/verify/i);
+  });
+
+  it.each([false, true])("keeps pasted prompt footnotes separate from answer sources (cited answer: %s)", (cited) => {
+    const prompt = "Evaluate this pasted writeup:\n\nA pasted claim.[^7_99]\n\n[^7_99]: https://example.com/pasted-source";
+    const data = [{
+      ...turns()[0], prompt,
+      response: cited ? "My assessment.[1]" : "My assessment without web search.",
+      sources: cited ? turns()[0].sources : [],
+    }];
+    const native = `# ${prompt}\n\n${nativeExport(data)}`;
+    const api = load();
+    const output = api.annotateSessionConversation(native, data);
+    expect(output.warnings).toEqual([]);
+    expect(output.text).toContain(`<!-- PPLX-ROLE: prompt -->\n${prompt}`);
+    expect(output.text.split("<!-- PPLX-ROLE: sources -->")[1]).toBe(
+      cited ? "\n[^1_1]: https://example.com/first\n\n[^1_2]: https://example.com/unused" : "\n(none)",
+    );
+    if (cited) {
+      expect(() => api.annotateSessionConversation(native.replace("[^1_1]: https://example.com/first", ""), data)).toThrow(/verify/i);
+    }
+  });
+
   it("accepts a source URL that differs only by %-escaping and writes the encoded form", () => {
     // Real Perplexity data: the structured value is percent-encoded while the
     // native Markdown can contain a raw space for the same source
@@ -490,9 +541,32 @@ describe("native session exports", () => {
     await expect(load(fetcher).readSessionTurns()).rejects.toThrow(/changed/i);
   });
 
-  it("continues to reject changed list numbering in ordinary sessions", () => {
+  it("restores native list numbering in cited sessions", () => {
     const data = [{ ...turns()[0], response: "3. Third item.[1]" }];
-    expect(() => load().annotateSessionConversation(nativeExport(data).replace("3. Third item", "1. Third item"), data)).toThrow(/verify/i);
+    const output = load().annotateSessionConversation(nativeExport(data).replace("3. Third item", "1. Third item"), data);
+    expect(output.text).toContain("3. Third item.[^1_1]");
+  });
+
+  it("repairs spurious fences and restarted lists in cited prose without losing sources", () => {
+    const data = [{
+      ...turns()[0],
+      response: "## Format\n\n- **Metadata**: Inject head elements.[1]\n\n## Extracting\n\n1. **Pin a version**: Use the release tag.[1]\n2. **Inventory writers**: Inspect the modules.[2]\n3. **Parameterize options**: Map each flag.[1]\n4. **Read serialization**: Preserve every field.[2]\n\nFinal paragraph.",
+    }];
+    const native = nativeExport(data)
+      .replace("- **Metadata**: Inject head elements.[^1_1]", "```\n- **Metadata**: Inject head elements.[^1_1]\n```")
+      .replace("2. **Inventory writers**: Inspect the modules.[^1_2]", "```\n1. **Inventory writers**: Inspect the modules.[^1_2]\n```")
+      .replace("3. **Parameterize", "1. **Parameterize")
+      .replace("4. **Read serialization", "2. **Read serialization");
+    const api = load();
+    const output = api.annotateSessionConversation(native, data);
+    expect(output.text).toContain(data[0].response.replace(/\[(\d+)\]/g, "[^1_$1]"));
+    expect(output.text).not.toContain("```");
+    const dialog = parsePerplexityDialog(output.text);
+    expect(dialog.turns.map(t => t.role)).toEqual(["prompt", "ai"]);
+    expect(dialog.turns[1].citations.map(c => c.url)).toEqual(data[0].sources.map(s => s.url));
+    expect(() => api.annotateSessionConversation(native.replace("every field", "some fields"), data)).toThrow(/verify/i);
+    expect(() => api.annotateSessionConversation(native.replace("https://example.com/unused", "https://example.com/wrong"), data)).toThrow(/verify/i);
+    expect(() => api.annotateSessionConversation(native.replace("1. **Parameterize", "**Parameterize"), data)).toThrow(/verify/i);
   });
 
   it.each([
