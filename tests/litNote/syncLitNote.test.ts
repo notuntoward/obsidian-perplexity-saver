@@ -1153,6 +1153,71 @@ describe("literature note reconciliation", () => {
 		}
 	});
 
+	it.each([
+		{ fragmentName: "highlight", fragment: "#hl=annotation-42", pluginState: "absent", enabled: false },
+		{ fragmentName: "highlight", fragment: "#hl=annotation-42", pluginState: "enabled", enabled: true },
+		{ fragmentName: "quote", fragment: "#q=quoted%20text", pluginState: "absent", enabled: false },
+		{ fragmentName: "quote", fragment: "#q=quoted%20text", pluginState: "enabled", enabled: true },
+	])("preserves HTML++ $fragmentName fragments during Saver sync with HTML++ $pluginState", async ({ fragment, enabled }) => {
+		const root = await mkdtemp(path.join(tmpdir(), "saver-html-fragment-"));
+		const folder = path.join(root, "attachments");
+		try {
+			await mkdir(folder);
+			const attachmentPath = path.join(folder, "new.html");
+			await writeFile(attachmentPath, "snapshot");
+			const f = fixture();
+			const newAttachment = Object.assign(new TFile(), {
+				path: "attachments/new.html", basename: "new", extension: "html",
+			});
+			const lookup = f.app.metadataCache.getFirstLinkpathDest;
+			f.app.metadataCache.getFirstLinkpathDest = (link, sourcePath) =>
+				link === "new.html" || link === newAttachment.path ? newAttachment : lookup(link, sourcePath);
+			const getAbstractFileByPath = f.app.vault.getAbstractFileByPath;
+			f.app.vault.getAbstractFileByPath = (filePath) =>
+				filePath === newAttachment.path ? newAttachment : getAbstractFileByPath(filePath);
+			Object.assign(f.app, { plugins: { enabledPlugins: new Set(enabled ? ["html-plus-plus"] : []) } });
+
+			const adapter = f.app.vault.adapter as FileSystemAdapter;
+			adapter.getBasePath = () => root;
+			adapter.getFullPath = (filePath) => path.join(root, filePath);
+			adapter.stat = async (filePath) => {
+				try {
+					const info = await stat(path.join(root, filePath));
+					return { type: "file", size: info.size, mtime: info.mtimeMs, ctime: info.ctimeMs };
+				} catch (error) {
+					if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return null;
+					throw error;
+				}
+			};
+			Object.assign(f.item, {
+				automaticAttachments: true, libraryType: "user", citationKeyCheck: undefined,
+				linkedAttachmentBaseDirectory: folder, linkedAttachmentBaseDirectoryValidated: true,
+				attachments: [{ itemkey: "ATT1", isFile: true, mode: "linked", path: attachmentPath }],
+				zoteroChanges: {
+					previousCitekey: "old",
+					attachmentMoves: [{ itemkey: "ATT1", from: path.join(folder, "old.html"), to: attachmentPath }],
+				},
+			});
+			f.setBody("> [!info]- [**Zotero**]()<!-- zotero-attachments:start --> | **[[old.html|HTM]]**<!-- zotero-attachments:end -->\n\nPersonal notes.\n");
+			f.addBodyLink(`[[old.html${fragment}|Read]]`, `old.html${fragment}`);
+			f.app.fileManager.generateMarkdownLink = (file, _source, subpath, display) => `[[${file.path}${subpath}|${display}]]`;
+
+			const prompt = vi.fn().mockResolvedValue("cancel");
+			const before = f.getBody();
+			const prepared = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { prepareOnly: true });
+			expect(prepared.status).toBe("prepared");
+			const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { expectedContent: prepared.snapshot });
+
+			expect(result.status).toBe("updated");
+			expect(f.getBody()).toContain(`[[attachments/new.html${fragment}|Read]]`);
+			expect(f.getBody()).not.toContain(`[[old.html${fragment}|Read]]`);
+			expect(f.getBody()).not.toBe(before);
+			expect(prompt).not.toHaveBeenCalled();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("updates key and attachment links without changing personal content or metadata", async () => {
 		const f = fixture();
 		const confirm = accept();
