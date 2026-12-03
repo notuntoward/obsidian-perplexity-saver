@@ -99,6 +99,7 @@ suites, and preserving the 120-second request timeout and Obsidian-owned
 overwrite/missing-note decisions.
 
 <!-- BEGIN SUITE IMPACT -->
+
 ## Suite impact
 
 ### Evidence-first testing and debugging
