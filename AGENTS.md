@@ -24,6 +24,17 @@ Keep fresh Git branch/identity/message/hook checks and final remote-tip verifica
 
 ### Safe Perplexity userscript debugging
 
+Reduce user round trips by grouping independent setup checks into one compact
+initial checklist: Tampermonkey's global enable switch, the individual exporter's
+switch and version, Chrome's userscript and site-access permissions, and a page
+reload. Inspect all supplied screenshots before asking for more evidence.
+In follow-ups, mark checked items with `[x]` and state their observed result;
+leave unknown items as `[ ]`. Do not equate a completed check with a passing
+result or repeat confirmed checks unless relevant state changes.
+If setup checks pass, request only the next smallest discriminating diagnostic,
+such as the button-existence result and the exporter's own startup/error output
+with Console's **Info** level enabled, not another full console dump.
+
 For a missing floating export button, check Tampermonkey's toolbar popup before
 changing code or escalating to browser automation. Its top-level **Enabled**
 row is a separate global switch: a **red X with greyed-out text means disabled**
