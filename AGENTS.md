@@ -24,6 +24,18 @@ Keep fresh Git branch/identity/message/hook checks and final remote-tip verifica
 
 ### Safe Perplexity userscript debugging
 
+For a missing floating export button, check Tampermonkey's toolbar popup before
+changing code or escalating to browser automation. Its top-level **Enabled**
+row is a separate global switch: a **red X with greyed-out text means disabled**
+even when the dashboard's individual script switch and Chrome's **Allow User
+Scripts** permission are on. Click that top-level row to obtain a green
+checkmark, reload the dialog, and verify that the button appears.
+
+Do not infer failed initialization from a missing startup log unless Console's
+**Info** level is enabled. Report-only CSP warnings and blocked analytics
+requests do not establish an exporter failure; inspect the exporter's own
+startup/error output and whether `pplx-obsidian-export-btn` exists.
+
 Do not launch a personal Chrome profile or import cookies, storage state,
 captures, or browser sessions. Start with the userscript, existing tests, and
 source inspection. For a live DOM/React question, use
