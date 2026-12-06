@@ -102,7 +102,7 @@ describe("Direct exporter controls ported from the Complexity workflow", () => {
     vi.unstubAllGlobals();
   });
 
-  it("initializes its own blob registry and unlocks after successful exports and read failures", async () => {
+  it("leaves artifact downloads untouched and unlocks after requested exports and read failures", async () => {
     document.body.innerHTML = '<main><div data-message-bubble="right">Full prompt</div></main>';
     const clipboard = vi.fn();
     const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
@@ -131,7 +131,58 @@ describe("Direct exporter controls ported from the Complexity workflow", () => {
         origin: "https://www.perplexity.ai",
       });
       const control = button();
+      const selectMarkdown = () => {
+        const menu = document.createElement("div");
+        menu.setAttribute("role", "menu");
+        const item = document.createElement("button");
+        item.setAttribute("role", "menuitem");
+        item.textContent = "Export as Markdown";
+        menu.append(item);
+        document.body.append(menu);
+        item.click();
+        menu.remove();
+      };
+      const artifact = (filename: string, href?: string) => {
+        const blob = new Blob(["artifact"]);
+        Object.defineProperty(blob, "text", { value: read });
+        const anchor = document.createElement("a");
+        anchor.href = href || URL.createObjectURL(blob);
+        anchor.download = filename;
+        anchor.click();
+        expect(download).toHaveBeenLastCalledWith();
+        expect(download.mock.instances.at(-1)).toBe(anchor);
+      };
+      const escape = vi.fn();
+      document.addEventListener("keydown", escape);
+      try {
+        for (const filename of ["preview.png", "artifacts.zip", "brief.md", "notes.txt", ""]) {
+          artifact(filename);
+        }
+        artifact("preview.png", "data:image/png;base64,YXJ0aWZhY3Q=");
+        await vi.advanceTimersByTimeAsync(0);
+        expect(read).not.toHaveBeenCalled();
+        expect(fetcher).not.toHaveBeenCalled();
+        expect(clipboard).not.toHaveBeenCalled();
+        expect(escape).not.toHaveBeenCalled();
+        expect(document.querySelector("#pplx-clip-toast")).toBeNull();
+        expect(control.disabled).toBe(false);
+        download.mockClear();
+
+        selectMarkdown();
+        artifact("preview.png");
+        artifact("artifacts.zip");
+        await vi.advanceTimersByTimeAsync(0);
+        expect(read).not.toHaveBeenCalled();
+        expect(fetcher).not.toHaveBeenCalled();
+        expect(clipboard).not.toHaveBeenCalled();
+        expect(escape).not.toHaveBeenCalled();
+        expect(control.disabled).toBe(true);
+        download.mockClear();
+      } finally {
+        document.removeEventListener("keydown", escape);
+      }
       const exportBlob = () => {
+        if (!control.disabled) selectMarkdown();
         const blob = new Blob(["native"]);
         Object.defineProperty(blob, "text", { value: read });
         const anchor = document.createElement("a");

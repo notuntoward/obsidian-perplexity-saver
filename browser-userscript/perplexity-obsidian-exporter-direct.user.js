@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Perplexity → Obsidian Markdown Exporter (Direct & Robust)
 // @namespace    scott-otterson-obsidian-export-direct
-// @version      8.29
+// @version      8.30
 // @description  One-click Perplexity Markdown capture for Obsidian, with full session prompts and verified responses/sources. No Complexity extension required.
 // @match        https://www.perplexity.ai/*
 // @match        https://perplexity.ai/*
@@ -32,11 +32,6 @@
     try {
       if (obj instanceof Blob) {
         blobRegistry.set(url, obj);
-        try {
-          dismissPerplexityToasts();
-        } catch {
-          // Toast dismissal is best-effort.
-        }
       }
     } catch {
       // Blob interception must not break the page's object URL API.
@@ -1741,8 +1736,8 @@
   }
 
   function isExportDownload(href, download) {
-    return (download && /\.(md|markdown|txt)$/i.test(download)) ||
-           (href && (href.startsWith("blob:") || href.startsWith("data:")));
+    return !!href && (href.startsWith("blob:") || href.startsWith("data:")) &&
+      (!download || /\.(md|markdown|txt)$/i.test(download));
   }
 
   function applyNativeThemeStyles(el) {
@@ -2124,7 +2119,8 @@
     try {
       const href = this.href || "";
       const looksLikeExport = isExportDownload(href, this.download);
-      if (looksLikeExport) {
+      if (looksLikeExport && pendingExport?.menuSelected && !pendingExport.processing &&
+          !pendingExport.cancelled && pendingExport.url === location.href) {
         handleCandidateHref(href, this);
         dismissPerplexityToasts();
         return;
@@ -2161,30 +2157,6 @@
     }, true);
   } catch {
     // The capture listener is best-effort.
-  }
-
-  // Listen for Enter key on inputs containing export commands to trigger suppression immediately
-  try {
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        const activeEl = document.activeElement;
-        if (activeEl && (activeEl.tagName === "TEXTAREA" || activeEl.tagName === "INPUT" || activeEl.isContentEditable)) {
-          const val = (activeEl.value || activeEl.textContent || "").toLowerCase();
-          if (val.includes("export")) {
-            dismissPerplexityToasts();
-          }
-        }
-      }
-    }, true);
-  } catch {
-    // The keyboard listener is best-effort.
-  }
-
-  // Proactively run toast suppression & setup global observer immediately on userscript load
-  try {
-    dismissPerplexityToasts();
-  } catch {
-    // Initial suppression is best-effort.
   }
 
   if (document.body) start();

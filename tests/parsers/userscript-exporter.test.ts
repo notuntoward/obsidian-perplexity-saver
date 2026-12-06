@@ -1355,6 +1355,10 @@ describe("Userscript Exporter progress prompt suppression", () => {
 
     // Negative case: other extension like .pdf and normal HTTPS url
     expect(isExportDownload("https://www.perplexity.ai/abc-123.pdf", "file.pdf")).toBe(false);
+    expect(isExportDownload("https://www.perplexity.ai/export.md", "export.md")).toBe(false);
+    expect(isExportDownload("blob:https://www.perplexity.ai/image", "preview.png")).toBe(false);
+    expect(isExportDownload("blob:https://www.perplexity.ai/archive", "artifacts.zip")).toBe(false);
+    expect(isExportDownload("data:image/png;base64,abc", "preview.png")).toBe(false);
   });
 
   describe("userscript wrapMarkdown and export text detection", () => {

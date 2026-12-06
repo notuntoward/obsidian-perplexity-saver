@@ -286,6 +286,10 @@ To set up the automated boundary-aligning "Direct" exporter:
    - Turn on **Allow access to file URLs** and/or **Allow user scripts** depending on your browser.
 4. Reload your Perplexity tab. Click the floating **Copy for Obsidian** icon beside the composer. It opens Perplexity's native menu and selects **Export as Markdown** for you. That menu is deliberately hidden while the automated export drives it (version 8.19 and later), so the popup does not flash on screen. You can also select **Export as Markdown** manually; both routes use the same capture pipeline.
 
+Version 8.30 only intercepts a download after **Export as Markdown** is selected.
+Artifact downloads (including images, ZIP archives, and independently downloaded
+Markdown/text files) remain native downloads and do not trigger clipboard capture.
+
 Version 8.12 brings back the circular Obsidian icon, purple hover feedback and
 light/dark glass styling from the older Complexity script, without its extension
 dependency. The button follows the composer when the page resizes, moves above
