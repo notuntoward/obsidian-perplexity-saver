@@ -1813,9 +1813,22 @@ describe("literature note reconciliation", () => {
 		expect(f.getBody()).toContain("[[old.pdf|Read]]");
 	});
 
-	it("leaves an unrelated link in the info header unchanged", async () => {
+	it("leaves an unrelated literature-source link in the callout header unchanged", async () => {
 		const f = fixture();
-		f.addHeaderLink("[[outside.pdf|Read]]", "outside.pdf");
+		const sourceLink = "[[lit/lit_sources/Tavernise26americansWhoAre (1).html#hl=5&color=green|shington spins on what many Americans see as an axis of acrimony with little relevance to their lives, people of different political persuasions are coming tog]]";
+		f.setBody(`> [!info]- &nbsp;[**Zotero**](zotero://select/library/items/ABC) | ${sourceLink}\n\nPersonal notes.\n`);
+		f.app.metadataCache.getFileCache = () => ({
+			frontmatter: f.fm,
+			links: [{
+				original: sourceLink,
+				link: "lit/lit_sources/Tavernise26americansWhoAre (1).html#hl=5&color=green",
+				displayText: "shington spins on what many Americans see",
+				position: {
+					start: { offset: f.getBody().indexOf(sourceLink), line: 0, col: f.getBody().indexOf(sourceLink) },
+					end: { offset: f.getBody().indexOf(sourceLink) + sourceLink.length, line: 0, col: f.getBody().indexOf(sourceLink) + sourceLink.length },
+				},
+			}],
+		});
 		const prompt = accept();
 		prompt.mockImplementation(async (title, _message, _buttons, review) =>
 			review ? `review:${JSON.stringify(review.map((row) => (row.kind === "note" ? "remove" : row.kind === "body" ? "0" : row.defaultValue)))}`
@@ -1823,7 +1836,7 @@ describe("literature note reconciliation", () => {
 		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt);
 		expect(result.status).toBe("updated");
 		expect(prompt.mock.calls.find((call) => call[3])?.[3]?.some((row) => row.kind === "body")).toBe(false);
-		expect(f.getBody()).toContain("[[outside.pdf|Read]]");
+		expect(f.getBody()).toContain(sourceLink);
 		expect(f.getBody()).not.toContain("[[attachments/new.pdf|Read]]");
 	});
 

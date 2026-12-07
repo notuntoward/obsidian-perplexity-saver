@@ -859,7 +859,7 @@ export async function syncLitNote(
 		}
 	}
 	const outsideAttachments = references.filter((reference) => {
-		const path = parseLinktext(reference.link).path;
+		const linkPath = parseLinktext(reference.link).path;
 		const handled =
 			reference.position.start.line === headerLine &&
 			managedRanges.some(
@@ -867,8 +867,26 @@ export async function syncLitNote(
 					reference.position.start.offset >= range.start &&
 					reference.position.end.offset <= range.end
 			);
+		if (reference.position.start.line === headerLine) return false;
+		const existing = attachmentLinkDestination(app, linkPath, file.path);
+		const owned = oldLinks.some((link) => {
+			const oldPath = attachmentLinkPath(link);
+			if (!oldPath) return false;
+			const parsedOldPath = parseLinktext(oldPath).path;
+			if (parsedOldPath === linkPath) return true;
+			const oldResolved = resolveAttachment(link, file.path);
+			if (oldResolved && existing && oldResolved.path === existing.path) return true;
+			return (
+				!existing &&
+				!linkPath.includes("/") &&
+				path.basename(parsedOldPath) === linkPath
+			);
+		});
 		return (
-			!handled && !/^https?:/i.test(path) && /\.(?:pdf|html|docx|pptx|epub|txt)$/i.test(path)
+			owned &&
+			!handled &&
+			!/^https?:/i.test(linkPath) &&
+			/\.(?:pdf|html|docx|pptx|epub|txt)$/i.test(linkPath)
 		);
 	});
 	const attachmentFiles = outsideAttachments.length ? zoteroFiles : [];
@@ -1026,7 +1044,7 @@ export async function syncLitNote(
 			kind: "add",
 			label: `Zotero item attachment: ${attachmentLinkPath(link) ?? "unavailable attachment"}`,
 			description:
-				"No matching resolved attachment link was identified in the Obsidian note's info header.",
+				"No matching resolved attachment link was identified in the callout header at the top of the Obsidian note.",
 			copyValue: attachmentLinkPath(link),
 			options: [
 				{ label: "Add a link to the Obsidian note", value: "add" },
@@ -1365,7 +1383,7 @@ export async function syncLitNote(
 		: legacy
 			? `The note has no Zotero library URI. Confirm it matches the item in ${item.libraryName || item.libraryURI}.`
 			: !oldHeader.includes(START)
-				? "The info header has no managed attachment markers. Matching attachment links in it will become Zotero-managed."
+				? "The callout header at the top of the note has no managed attachment markers. Only matching Zotero attachment links in that header will become Zotero-managed."
 				: "";
 	const duplicateFiles = identicalAttachments.some((pair) => pair.note.path !== pair.zotero.path);
 	const bulkSummary =
