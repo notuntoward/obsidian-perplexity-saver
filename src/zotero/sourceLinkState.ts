@@ -24,9 +24,10 @@
  * turn from the ownership list and keep the source" (see removeNoDialog.ts).
  */
 
-/** The three possible states a citation source can be in. */
+/** The possible states a citation source can be in. */
 export type SourceLinkState =
 	| { kind: "raw"; url: string; title?: string }
+	| { kind: "native-source-identifier"; text: string }
 	| { kind: "zotero-item"; citekey: string; zotkey: string; title?: string }
 	| { kind: "lit-note"; citekey: string; title?: string };
 
@@ -74,6 +75,8 @@ function renderLinkText(state: SourceLinkState): string {
 		}
 		case "raw":
 			return state.title ? `[${state.title}](${state.url})` : `<${state.url}>`;
+		case "native-source-identifier":
+			return `\`${state.text}\``;
 	}
 }
 
@@ -92,7 +95,7 @@ export function toBlockId(id: string): string {
  * such a link is not clickable, but it must parse so relinking can replace it.
  */
 const SOURCE_LINE_RE =
-	/^\[\^(?<id>[^\]]+)\]:\s+(?:\*{0,2}\[\[(?<wikilink>[^\]]+)\]\]\*{0,2}|\*{0,2}\[(?<title>.*)\]\((?<url>https?:\/\/[^\n)]+|zotero:\/\/[^\s)]+)\)\*{0,2}|<(?<bareUrl>[^>]+)>)\s*$/;
+	/^\[\^(?<id>[^\]]+)\]:\s+(?:\*{0,2}\[\[(?<wikilink>[^\]]+)\]\]\*{0,2}|\*{0,2}\[(?<title>.*)\]\((?<url>https?:\/\/[^\n)]+|zotero:\/\/[^\s)]+)\)\*{0,2}|<(?<bareUrl>[^>]+)>|`(?<literal>[a-zA-Z0-9._-]+)`)\s*$/;
 
 /**
  * Parse a "# Sources" line back into a structured object.
@@ -110,7 +113,9 @@ export function parseSourceLine(line: string): ParsedSourceLine | null {
 
 	let state: SourceLinkState;
 	let rawUrl = "";
-	if (g.wikilink) {
+	if (g.literal) {
+		state = { kind: "native-source-identifier", text: g.literal };
+	} else if (g.wikilink) {
 		const parts = g.wikilink.split("|");
 		const citekey = parts[0].trim();
 		let title: string | undefined = undefined;

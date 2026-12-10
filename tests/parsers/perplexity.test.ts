@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { parsePerplexityDialog, isPerplexityContent } from "../../src/parsers/perplexity";
 import { buildNoteBody } from "../../src/normalize/buildNote";
+import { deduplicateDialogCitations } from "../../src/normalize/turns";
 
 describe("isPerplexityContent", () => {
 	it("detects the [Perplexity](perplexity.ai/...) metadata line", () => {
@@ -430,6 +431,33 @@ AI response 2.`;
 });
 
 describe("parsePerplexityDialog — annotated format", () => {
+	it("preserves uncited listed sources and non-URL entries in the saved note", () => {
+		const raw = `<!-- PPLX-TURN 1 -->
+<!-- PPLX-ROLE: prompt -->
+Question
+
+<!-- PPLX-ROLE: ai -->
+Answer.[1]
+
+<!-- PPLX-ROLE: sources -->
+[^1_1]: https://example.com/cited
+[^1_2]: https://example.com/uncited
+[^1_3]: projects.example_memory
+[^1_4]: https://example.com/related-thread`;
+		const dialog = parsePerplexityDialog(raw);
+		deduplicateDialogCitations(dialog);
+		const { body, sourceLines } = buildNoteBody(dialog);
+		expect(sourceLines).toHaveLength(4);
+		expect(body).toContain("[^1_1]: <https://example.com/cited>");
+		expect(body).toContain("[^1_2]: <https://example.com/uncited>");
+		expect(body).toContain("[^1_3]: `projects.example_memory`");
+		expect(body).toContain("[^1_4]: <https://example.com/related-thread>");
+		const appended = buildNoteBody({ sourceVendor: "perplexity", turns: [] }, {
+			existingSourceText: sourceLines.join("\n"),
+		});
+		expect(appended.sourceLines).toEqual(sourceLines);
+	});
+
 	it("parses the annotated format correctly with PPLX-TURN and PPLX-ROLE tags", () => {
 		const raw = `[Perplexity](https://www.perplexity.ai/search/d32a8935-7c70-4902-b3d8-64e2b7d0fcc9) · *2026-08-03 20:35 PDT*
 

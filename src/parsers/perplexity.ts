@@ -144,7 +144,7 @@ function parseAnnotatedPerplexityDialog(normalizedText: string): DialogFile {
 		}
 
 		// Parse the bibliography list to map citation references for this turn
-		const urlByNum = new Map<string, { url: string; title?: string }>();
+		const urlByNum = new Map<string, { url: string; title?: string; literal?: true }>();
 		if (sourcesText && sourcesText !== "(none)") {
 			const lines = sourcesText.split("\n");
 			// Bare URLs may contain a literal space in the path (e.g.
@@ -159,6 +159,9 @@ function parseAnnotatedPerplexityDialog(normalizedText: string): DialogFile {
 					const title = fMatch[2] || undefined;
 					const url = fMatch[3] || fMatch[4];
 					urlByNum.set(num, { url, title });
+				} else {
+					const literal = line.match(/^\s*\[\^([^\]]+)\]:\s*([a-zA-Z0-9._-]+)\s*$/);
+					if (literal) urlByNum.set(literal[1], { url: literal[2], literal: true });
 				}
 			}
 		}
@@ -183,17 +186,16 @@ function parseAnnotatedPerplexityDialog(normalizedText: string): DialogFile {
 				const turnKey = `${turnNum}_${num}`;
 				const entry = urlByNum.get(turnKey) || urlByNum.get(num);
 				if (entry) {
-					citations.push({ origNum: num, url: entry.url, title: entry.title });
+					citations.push({ origNum: num, ...entry });
 				}
 			}
 
-			// Fallback: if no inline references were matched but there are citations for this turn in urlByNum, add them
-			if (citations.length === 0 && urlByNum.size > 0) {
-				for (const [key, entry] of urlByNum.entries()) {
-					if (key.startsWith(`${turnNum}_`)) {
-						const num = key.slice(`${turnNum}_`.length);
-						citations.push({ origNum: num, url: entry.url, title: entry.title });
-					}
+			for (const [key, entry] of urlByNum.entries()) {
+				const num = key.startsWith(`${turnNum}_`) ? key.slice(`${turnNum}_`.length) :
+					/^\d+$/.test(key) ? key : "";
+				if (num && !seen.has(num)) {
+					seen.add(num);
+					citations.push({ origNum: num, ...entry });
 				}
 			}
 

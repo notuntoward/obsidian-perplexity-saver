@@ -19,6 +19,8 @@ export interface ParsedCitation {
 	/** Citation number as it appeared in the raw text, e.g. "3". */
 	origNum: string;
 	url: string;
+	/** A native source identifier rather than a URL. */
+	literal?: true;
 	/** Optional human-readable title for the linked source. */
 	title?: string;
 }

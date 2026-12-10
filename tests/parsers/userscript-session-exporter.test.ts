@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { parsePerplexityDialog } from "../../src/parsers/perplexity";
+import { buildNoteBody } from "../../src/normalize/buildNote";
+import { deduplicateDialogCitations } from "../../src/normalize/turns";
 
 interface SessionTurn {
   id: string;
@@ -14,6 +16,7 @@ interface SessionTurn {
 interface AnnotatedExport {
   text: string;
   warnings: number[];
+  unverifiedSourceTurns?: number[];
 }
 
 const script = readFileSync(resolve(__dirname, "../../browser-userscript/perplexity-obsidian-exporter-direct.user.js"), "utf8");
@@ -36,7 +39,7 @@ function load(fetcher = vi.fn()) {
     readSessionTurns: () => Promise<SessionTurn[]>;
     annotateSessionConversation: (text: string, turns: SessionTurn[]) => AnnotatedExport;
     stripLogo: (text: string) => { result: string; removed: boolean };
-  } = new Function("document", "fetch", "location", names.map(helper).join("\n") +
+  } = new Function("document", "fetch", "location", "const SCRIPT_VERSION = 'test';\n" + names.map(helper).join("\n") +
     "\nreturn { sessionTurnsFromResults, readSessionTurns, annotateSessionConversation, stripLogo };")(
       document, fetcher, new URL("https://www.perplexity.ai/session/test"),
     );
@@ -147,6 +150,31 @@ describe("native session exports", () => {
     const data = [{ ...turns()[0], response: "An answer with no web search.", sources: [] }];
     const output = load().annotateSessionConversation(nativeExport(data), data);
     expect(output.text).toContain("<!-- PPLX-ROLE: sources -->\n(none)");
+  });
+
+  it("preserves uncited listed native-only entries while verifying structured sources", () => {
+    const data = [{ ...turns()[0], response: "A verified claim.[1]" }];
+    const native = nativeExport(data)
+      .replace('<span style="display:none"></span>',
+        '<span style="display:none">[^1_1][^1_2][^1_3][^1_4]</span>') +
+      "\n\n[^1_3]: projects.example_memory\n\n[^1_4]: https://example.com/related-thread";
+    const api = load();
+    const output = api.annotateSessionConversation(native, data);
+    expect(output.unverifiedSourceTurns).toEqual([1]);
+    expect(output.text).toContain("[^1_3]: projects.example_memory");
+    expect(output.text).toContain("[^1_4]: https://example.com/related-thread");
+    const dialog = parsePerplexityDialog(output.text);
+    deduplicateDialogCitations(dialog);
+    const note = buildNoteBody(dialog);
+    expect(note.sourceLines).toHaveLength(4);
+    expect(note.body).toContain("[^1_3]: `projects.example_memory`");
+    expect(note.body).toContain("[^1_4]: <https://example.com/related-thread>");
+    expect(() => api.annotateSessionConversation(native.replace("https://example.com/first", "https://example.com/wrong"), data)).toThrow(/verify/i);
+    expect(() => api.annotateSessionConversation(native.replace("A verified claim", "A different claim"), data)).toThrow(/verify/i);
+    expect(() => api.annotateSessionConversation(native.replace("A verified claim.[^1_1]", "A verified claim.[^1_3]"), data)).toThrow(/verify/i);
+    expect(() => api.annotateSessionConversation(native.replace("[^1_3][^1_4]</span>", "[^1_4]</span>"), data)).toThrow(/verify/i);
+    expect(() => api.annotateSessionConversation(native.replace("[^1_3]: projects.example_memory", "[^1_5]: projects.example_memory"), data)).toThrow(/verify/i);
+    expect(() => api.annotateSessionConversation(native.replace("projects.example_memory", "javascript:alert(1)"), data)).toThrow(/verify/i);
   });
 
   it("verifies and imports mixed sessions whose uncited turns omit the web-result block", () => {
@@ -623,18 +651,50 @@ describe("native session exports", () => {
     expect(() => api.sessionTurnsFromResults([{ query_str: "Only a prompt" }])).toThrow();
   });
 
+  it("reports bounded structural diagnostics for unsupported workflow answers without private content", () => {
+    const structured = results();
+    structured[1].query_str = "PRIVATE PROMPT";
+    const workflow = structured[1].blocks[0].workflow_block!;
+    workflow.status = "PRIVATE STATUS";
+    workflow.steps[0].items = Array.from({ length: 20 }, () => ({
+      type: "PRIVATE TYPE", variant: "PRIVATE VARIANT",
+      payload: { text_payload: { text: "PRIVATE ANSWER", is_streaming: false } },
+    }));
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(() => load().sessionTurnsFromResults(structured)).toThrow(/incomplete|unsupported/i);
+      expect(spy).toHaveBeenCalledOnce();
+      const message = String(spy.mock.calls[0][0]);
+      expect(message).toMatch(/^\[PPLX Session Shape\] /);
+      expect(message).not.toContain("PRIVATE");
+      const diagnostic = JSON.parse(message.slice("[PPLX Session Shape] ".length));
+      expect(diagnostic.turn).toBe(2);
+      expect(diagnostic.workflowStatus).toBe("other");
+      expect(diagnostic.itemCount).toBe(20);
+      expect(diagnostic.answerCount).toBe(0);
+      expect(diagnostic.items).toHaveLength(8);
+      expect(diagnostic.items[0]).toMatchObject({
+        type: "other", variant: "other", textType: "string", streaming: false,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("routes session exports through verified assembly without legacy expansion or React search", async () => {
     const clipboard = vi.fn(async (_text: string) => ({ success: true }));
+    const toast = vi.fn();
     const expand = vi.fn();
     const legacy = vi.fn();
     const api = load();
+    let session = turns();
     const copy: (text: string) => Promise<boolean> = new Function(
       "location", "showToast", "readSessionTurns", "annotateSessionConversation",
       "expandAllPrompts", "annotateConversation", "stripLogo", "collapseAllPrompts",
       "buildHeader", "writeToClipboard",
       helper("copyText") + "\nreturn copyText;",
     )(
-      { pathname: "/session/test" }, vi.fn(), async () => turns(), api.annotateSessionConversation,
+      { pathname: "/session/test" }, toast, async () => session, api.annotateSessionConversation,
       expand, legacy, (text: string) => ({ result: text }), vi.fn(),
       () => "[Perplexity](https://www.perplexity.ai/session/test)\n\n", clipboard,
     );
@@ -646,5 +706,15 @@ describe("native session exports", () => {
     clipboard.mockClear();
     expect(await copy(nativeExport().replace("Its final paragraph.", ""))).toBe(false);
     expect(clipboard).not.toHaveBeenCalled();
+    session = [{ ...turns()[0], response: "A verified claim.[1]" }];
+    const native = nativeExport(session)
+      .replace('<span style="display:none"></span>',
+        '<span style="display:none">[^1_3]</span>') +
+      "\n\n[^1_3]: projects.example_memory";
+    toast.mockClear();
+    expect(await copy(native)).toBe(true);
+    expect(toast).toHaveBeenLastCalledWith(
+      expect.stringContaining("native-only sources not independently verified"), "success",
+    );
   });
 });

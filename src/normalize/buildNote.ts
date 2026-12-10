@@ -185,7 +185,7 @@ function rewriteCitationsForTurn(
 			entry = {
 				id,
 				turnIds: new Set([turnId]),
-				state: { kind: "raw", url: c.url, title: c.title },
+				state: c.literal ? { kind: "native-source-identifier", text: c.url } : { kind: "raw", url: c.url, title: c.title },
 				rawUrl: c.url,
 			};
 			sourcesById.set(id, entry);

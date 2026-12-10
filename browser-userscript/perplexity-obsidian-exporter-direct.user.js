@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Perplexity → Obsidian Markdown Exporter (Direct & Robust)
 // @namespace    scott-otterson-obsidian-export-direct
-// @version      8.30
+// @version      8.32
 // @description  One-click Perplexity Markdown capture for Obsidian, with full session prompts and verified responses/sources. No Complexity extension required.
 // @match        https://www.perplexity.ai/*
 // @match        https://perplexity.ai/*
@@ -1212,7 +1212,7 @@
       throw new Error("Session conversation data is unavailable or unsupported.");
     }
     const ids = new Set();
-    return results.map((entry) => {
+    return results.map((entry, index) => {
       let response, sources;
       let canceled = false;
       const apiRecord = entry.status === "completed" && typeof entry.text === "string";
@@ -1227,7 +1227,8 @@
         const workflow = entry.blocks?.find((b) => b.workflow_block)?.workflow_block;
         const sourceBlock = entry.blocks?.find((b) => "web_result_block" in b);
         sources = sourceBlock ? sourceBlock.web_result_block?.web_results : [];
-        const answers = workflow?.steps?.flatMap((step) => step.items || []).filter(
+        const items = workflow?.steps?.flatMap((step) => step.items || []) || [];
+        const answers = items.filter(
           (item) => item.type === "WORKFLOW_ITEM_TEXT" && item.variant === "answer"
         );
         if (entry.status === "COMPLETED" && workflow?.status === "WORKFLOW_CANCELED" && answers?.length === 0) {
@@ -1243,6 +1244,29 @@
             !answers?.length || answers.some((item) =>
               typeof item.payload?.text_payload?.text !== "string" ||
               item.payload.text_payload.is_streaming)) {
+          // Structural evidence only: never log conversation text or asset names.
+          const category = (value, allowed) => allowed.includes(value) ? value :
+            value === undefined ? "missing" : "other";
+          console.error("[PPLX Session Shape] " + JSON.stringify({
+            version: SCRIPT_VERSION,
+            turn: index + 1,
+            entryStatus: category(entry.status, ["COMPLETED", "IN_PROGRESS", "FAILED"]),
+            workflowStatus: category(workflow?.status,
+              ["WORKFLOW_COMPLETED", "WORKFLOW_CANCELED", "WORKFLOW_IN_PROGRESS", "WORKFLOW_FAILED"]),
+            workflowPresent: !!workflow,
+            stepCount: workflow?.steps?.length || 0,
+            itemCount: items.length,
+            answerCount: answers.length,
+            items: items.slice(-8).map((item) => ({
+              type: category(item.type, ["WORKFLOW_ITEM_TEXT", "WORKFLOW_ITEM_TOOL"]),
+              variant: category(item.variant, ["answer", "markdown", "final_answer", "text"]),
+              payloadType: typeof item.payload,
+              textPayloadType: typeof item.payload?.text_payload,
+              textType: typeof item.payload?.text_payload?.text,
+              streaming: typeof item.payload?.text_payload?.is_streaming === "boolean" ?
+                item.payload.text_payload.is_streaming : null,
+            })),
+          }));
           throw new Error("Session conversation data is incomplete or unsupported.");
         } else {
           response = answers.map((item) => item.payload.text_payload.text).join("\n\n");
@@ -1436,7 +1460,7 @@
     const answerOffset = answerIndex < 0 ? 0 : whole.map[answerIndex];
     // Pasted prompt footnotes are content, not this answer's source list.
     const definitions = sessionMarkdownMarkers(chunk).definitions.filter((d) => d.start >= answerOffset);
-    if (definitions.length !== turn.sources.length) {
+    if (definitions.length < turn.sources.length) {
       return fail("source-count", {
         nativeSources: definitions.length,
         reactSources: turn.sources.length,
@@ -1444,7 +1468,9 @@
         reactUrls: turn.sources.slice(0, 6).map((s) => String(s.url).slice(0, 100)),
       });
     }
-    const firstBad = definitions.findIndex((d, i) =>
+    const verifiedDefinitions = definitions.slice(0, turn.sources.length);
+    const extraDefinitions = definitions.slice(turn.sources.length);
+    const firstBad = verifiedDefinitions.findIndex((d, i) =>
       d.turn !== number || d.number !== i + 1 ||
       !sessionSourceMatches(d.value, turn.sources[i].url)
     );
@@ -1459,12 +1485,26 @@
       });
     }
 
+    if (extraDefinitions.length) {
+      const hidden = [...chunk.matchAll(/<span style="display:none">([\s\S]*?)<\/span>/g)];
+      const visible = chunk.replace(/<span style="display:none">[\s\S]*?<\/span>/g, "");
+      const visibleRefs = sessionMarkdownMarkers(visible, ignoreFences).references;
+      const hiddenRefs = hidden.flatMap((span) => sessionMarkdownMarkers(span[1], true).references);
+      if (extraDefinitions.some((d, i) => {
+        const url = URL.parse(d.value);
+        const supported = url ? (url.protocol === "https:" || url.protocol === "http:") &&
+          !url.username && !url.password : /^[a-zA-Z0-9._-]+$/.test(d.value);
+        return d.turn !== number || d.number !== turn.sources.length + i + 1 || !supported ||
+          !hiddenRefs.some((ref) => ref.turn === number && ref.number === d.number) ||
+          visibleRefs.some((ref) => ref.turn === number && ref.number === d.number);
+      })) return fail("unsupported-native-only-sources");
+    }
+
     const sourceStart = definitions[0]?.start ?? chunk.length;
-    // Rebuild the definitions from the structured URLs (already verified
-    // 1:1 and in order), so a native raw space becomes the encoded form that
-    // Obsidian can linkify.
+    // Use verified structured URLs where available, and retain the extra
+    // native-only entries verbatim.
     const sources = definitions.map((d, i) =>
-      `[^${d.turn}_${d.number}]: ${displaySourceUrl(turn.sources[i].url)}`
+      `[^${d.turn}_${d.number}]: ${i < turn.sources.length ? displaySourceUrl(turn.sources[i].url) : d.value}`
     ).join("\n\n");
     let remainder = chunk.slice(sourceStart);
     for (const d of definitions.slice().reverse()) {
@@ -1537,7 +1577,7 @@
       response = response.replace(ordered, () => originalMarkers[index++][0]);
     }
     const verifiedResponse = turn.computer && !turn.sources.length ? turn.response : cleanSessionCitationLabels(response, turn.response);
-    return { prompt: turn.prompt, response: verifiedResponse, sources };
+    return { prompt: turn.prompt, response: verifiedResponse, sources, unverifiedSources: extraDefinitions.length };
   }
 
   function cleanSessionCitationLabels(response, original) {
@@ -1571,6 +1611,7 @@
     if (!turns.length || separators.length > 2000) throw new Error("Cannot verify session export structure.");
     const boundaries = [...separators, { start: text.length, end: text.length }];
     const output = [];
+    const unverifiedSourceTurns = [];
     let offset = 0;
     for (const [index, turn] of turns.entries()) {
       let verified = null;
@@ -1620,6 +1661,7 @@
         }));
         throw new Error(`Could not verify session export turn ${index + 1}.`);
       }
+      if (verified.unverifiedSources) unverifiedSourceTurns.push(index + 1);
       output.push(
         `<!-- PPLX-TURN ${index + 1} -->\n` +
         `<!-- PPLX-ROLE: prompt -->\n${verified.prompt}\n\n` +
@@ -1642,7 +1684,7 @@
       }));
       throw new Error("Could not verify all session export turns.");
     }
-    return { text: output.join("\n\n"), warnings: [] };
+    return { text: output.join("\n\n"), warnings: [], unverifiedSourceTurns };
   }
 
   // Attempt the clipboard write with a layered fallback, since no single
@@ -1703,7 +1745,7 @@
       assembled = annotateConversation(logoStripped, toggles);
       collapseAllPrompts();
     }
-    const { text: annotated, warnings } = assembled;
+    const { text: annotated, warnings, unverifiedSourceTurns = [] } = assembled;
 
     const full = buildHeader() + annotated;
 
@@ -1731,7 +1773,10 @@
     const warningSuffix = warnings.length > 0
       ? ` (turn(s) ${warnings.join(", ")} boundaries unresolved — used fallback split)`
       : "";
-    showToast(`Copied to clipboard — safe to leave this page now${warningSuffix}`, "success");
+    const sourceSuffix = unverifiedSourceTurns.length > 0
+      ? ` (turn(s) ${unverifiedSourceTurns.join(", ")} include native-only sources not independently verified)`
+      : "";
+    showToast(`Copied to clipboard — safe to leave this page now${warningSuffix}${sourceSuffix}`, "success");
     return true;
   }
 

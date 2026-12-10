@@ -320,7 +320,12 @@ can contain only the first turn. Earlier prompts need not be visible and
 total timeout and limits of 10 pages / 1,000 turns; incomplete or failed requests
 leave the clipboard unchanged. Responses and source URL footnotes come from the native export.
 Before copying, it checks response text (ignoring formatting/citation syntax),
-cited source numbers, every source URL and the conversation's turn order.
+cited source numbers, every structured source URL and the conversation's turn order.
+Version 8.32 also retains additional native-only entries that appear only in
+Perplexity's hidden source list, even when they are not cited. It checks the
+structured source URLs as before, but cannot independently verify those extra
+entries; the copy notification identifies affected turns. Non-URL identifiers
+are preserved as text in the note's Sources section.
 It preserves native response formatting except for source-free Computer answers,
 where it uses the verified structured answer to avoid native list/fence corruption.
 It does not add source-card snippets or titles that the native export omits.

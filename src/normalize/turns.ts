@@ -208,7 +208,7 @@ export function deduplicateSameTurnCitations(turn: DialogTurn): void {
 
 	let newNumCounter = 1;
 	for (const citation of turn.citations) {
-		const normalizedUrl = normalizeUrl(citation.url);
+		const normalizedUrl = citation.literal ? `literal:${citation.url}` : normalizeUrl(citation.url);
 		let newNum = seenUrls.get(normalizedUrl);
 		if (!newNum) {
 			newNum = String(newNumCounter++);
@@ -217,6 +217,7 @@ export function deduplicateSameTurnCitations(turn: DialogTurn): void {
 				origNum: newNum,
 				url: citation.url,
 				title: citation.title,
+				...(citation.literal ? { literal: true } : {}),
 			});
 		} else {
 			// Merge titles: if the existing citation has no title, adopt the duplicate's title
