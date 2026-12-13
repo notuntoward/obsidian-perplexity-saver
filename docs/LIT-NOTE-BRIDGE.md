@@ -70,18 +70,25 @@ server in `src/litNote/litNoteServer.ts` (`127.0.0.1:27124`).
   including matching Zotero items in accessible libraries. The check is included
   in the plan snapshot and rechecked immediately before changing Zotero.
 - Payloads include the library name and attachment item keys. The companion's
-  key-choice workflow records the previous citekey and attachment path changes
-  verified by the same attachment item key in `zoteroChanges`. Direct Zotero
-  edits need not supply this history. Body/page links follow verified moves,
-  retaining page fragments, display text, and embeds. A missing old-key generated
-  filename may instead follow a unique current new-key attachment of the same
-  extension; recheck that the old target remains missing or empty before writing.
-  Existing unrelated files are preserved. Automatic key changes never delete files.
+  key-choice workflow and its retained Zotero baseline can supply the previous
+  citekey and attachment path changes verified by the same attachment item key
+  in `zoteroChanges`. A baseline cannot recover an old path it never observed.
+  Saver repairs indexed note links and properties and Canvas file/text nodes for
+  verified moves, retaining fragments, display text, and embeds. A completed
+  no-change replay returns `attachmentRenameLinksChecked: true` so the companion
+  can acknowledge the history; ordinary skipped or failed operations cannot.
+  A missing old header attachment without verified path history blocks automatic
+  key reconciliation instead of guessing. Existing unrelated files are preserved.
+  Automatic key changes never delete files. Opening or creating a note matches
+  its Zotero item identity before its citation-key filename; duplicate identities
+  and conflicting filename identities are reported rather than silently chosen.
+  If a literature note is not indexed, identity-based opening and creation
+  report the problem instead of guessing. A create decision rechecks that
+  association before writing.
 - Zotero item add, modify, delete, trash, and restore notifications trigger a
   debounced companion rescan, including direct citation-key and attachment
   changes. Note links do not store attachment history; unmatched links require
-  review and are not paired automatically by filename or extension, except for
-  the explicitly scoped missing old-key generated filename described above.
+  review and are not paired automatically by filename or extension.
 - When a note and Zotero already link to the same verified, non-empty file,
   extra Obsidian attachment links to missing or zero-byte targets are removed
   automatically. Files and links to non-empty targets are preserved; targets
@@ -95,7 +102,9 @@ server in `src/litNote/litNoteServer.ts` (`127.0.0.1:27124`).
   finder and Obsidian's metadata cache; cross-library fallback runs only when needed.
   Repeated attachment references reuse size/existence checks within that operation.
   Sharing checks traverse cached references and link indexes once for all duplicate
-  candidates, including filesystem aliases. File comparisons reuse initial stats,
+  candidates, including filesystem aliases. Attachment rename planning reads
+  Markdown content only for notes with matching indexed references; Canvas files
+  still require a scan. File comparisons reuse initial stats,
   but still compare bytes and verify files after reading. Caches do not survive the
   operation; cleanup targets are checked afresh before writes.
 - A prepared plan with `needsAttachmentCheck` requires the companion to enumerate

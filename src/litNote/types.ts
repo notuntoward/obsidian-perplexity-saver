@@ -213,6 +213,7 @@ export interface LitNoteItemResult {
 	token?: string;
 	needsAttachmentCheck?: boolean;
 	deferUntilChanged?: boolean;
+	attachmentRenameLinksChecked?: boolean;
 	automaticRecoveryPending?: boolean;
 	preservation?: PreservedAttachmentSnapshot;
 }

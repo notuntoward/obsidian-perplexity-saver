@@ -2013,6 +2013,18 @@ describe("Lit Note Server", () => {
 		expect(syncLitNote).toHaveBeenCalledTimes(1);
 	});
 
+	it("returns the completed attachment-link check when a replay needs no edits", async () => {
+		const { app } = makeApp();
+		vi.mocked(syncLitNote)
+			.mockResolvedValueOnce({ citekey: "key", status: "prepared", snapshot: "original" })
+			.mockResolvedValueOnce({ citekey: "key", status: "skipped", attachmentRenameLinksChecked: true });
+		const item = { citekey: "key", itemkey: "ABC", libraryURI: "library",
+			zoteroChanges: { previousCitekey: "old", attachmentMoves: [{ itemkey: "ATT", from: "before", to: "after" }] } };
+		const prepared = await post(app, { action: "sync", data: [item] });
+		const applied = await post(app, { action: "apply-sync", token: prepared.results[0].token, data: [item] });
+		expect(applied.results[0]).toMatchObject({ status: "skipped", attachmentRenameLinksChecked: true });
+	});
+
 	it("rejects changed clickable citekey details during replay", async () => {
 		const { app } = makeApp();
 		const conflict = { title: "Work", itemkey: "ABC", libraryURI: "library", notePath: "lit/note.md", noteCitekey: "note", zoteroCitekey: "key",
@@ -2549,6 +2561,46 @@ describe("Lit Note Server", () => {
 			expect(askNoteDecision).not.toHaveBeenCalled();
 		});
 
+		it("recognizes an existing item whose citation-key filename has not yet changed", async () => {
+			vi.mocked(askNoteDecision).mockResolvedValue("open-existing");
+			const { app, created, modified } = makeApp([`${FOLDER}/old.md`]);
+			app.metadataCache.getFileCache.mockReturnValue({
+				frontmatter: { category: "literaturenote", zotero_item_key: "ITEM1", zotero_library_uri: "library" },
+			});
+			const json = await post(app, {
+				action: "create", data: [{ citekey: "new", title: "Work", itemkey: "ITEM1", libraryURI: "library" }],
+			});
+			expect(json.results).toEqual([{ citekey: "new", status: "opened" }]);
+			expect(askNoteDecision).toHaveBeenCalledOnce();
+			expect(created).toEqual([]);
+			expect(modified).toEqual([]);
+		});
+
+		it("does not create a duplicate if an item-matching note appears while a create decision is open", async () => {
+			const { app, files, created } = makeApp([`${FOLDER}/existing.md`]);
+			vi.mocked(askNoteDecision).mockImplementation(async () => {
+				files.set(`${FOLDER}/old.md`, Object.assign(Object.create(TFile.prototype), { path: `${FOLDER}/old.md` }));
+				return "skip";
+			});
+			app.metadataCache.getFileCache.mockImplementation((file: TFile) => file.path.endsWith("/old.md")
+				? { frontmatter: { category: "literaturenote", zotero_item_key: "ITEM1", zotero_library_uri: "library" } }
+				: {});
+			const json = await post(app, {
+				action: "create", data: [{ citekey: "existing", title: "Other" }, { citekey: "new", title: "Work", itemkey: "ITEM1", libraryURI: "library" }],
+			});
+			expect(json.results[1]).toMatchObject({ status: "error", error: expect.stringContaining("changed") });
+			expect(created).toEqual([]);
+		});
+
+		it("does not create a duplicate while an existing literature note is unindexed", async () => {
+			const { app, created } = makeApp([`${FOLDER}/old.md`]);
+			const json = await post(app, {
+				action: "create", data: [{ citekey: "new", title: "Work", itemkey: "ITEM1", libraryURI: "library" }],
+			});
+			expect(json.results).toMatchObject([{ status: "error", error: expect.stringContaining("indexed") }]);
+			expect(created).toEqual([]);
+		});
+
 		it("prompts in Obsidian and overwrites when the note exists", async () => {
 			vi.mocked(askNoteDecision).mockResolvedValue("overwrite");
 			const { app, created, modified } = makeApp([`${FOLDER}/existing.md`]);
@@ -2688,6 +2740,59 @@ describe("Lit Note Server", () => {
 
 			expect(askNoteDecision).not.toHaveBeenCalled();
 			expect(json.results).toEqual([{ citekey: "found", status: "opened" }]);
+		});
+
+		it("opens a literature note by item identity after its citekey changes", async () => {
+			const notePath = `${FOLDER}/old.md`;
+			const leaf = {
+				openFile: vi.fn(),
+				setEphemeralState: vi.fn(),
+				view: { editor: { focus: vi.fn() } },
+			};
+			const { app, created } = makeApp([notePath], { getLeaf: vi.fn(() => leaf) });
+			app.metadataCache.getFileCache.mockReturnValue({
+				frontmatter: { category: "literaturenote", zotero_item_key: "ITEM1", zotero_library_uri: "library" },
+			});
+			vi.mocked(askNoteDecision).mockResolvedValue("create");
+			const json = await post(app, {
+				action: "open",
+				data: [{ citekey: "new", title: "Work", itemkey: "ITEM1", libraryURI: "library" }],
+			});
+
+			expect(json.results).toEqual([{ citekey: "new", status: "opened" }]);
+			expect(leaf.openFile).toHaveBeenCalledWith(expect.objectContaining({ path: notePath }), expect.anything());
+			expect(askNoteDecision).not.toHaveBeenCalled();
+			expect(created).toEqual([]);
+		});
+
+		it("does not create or choose a note when an item identity matches multiple notes", async () => {
+			const { app, created } = makeApp([`${FOLDER}/old.md`, `${FOLDER}/other.md`]);
+			app.metadataCache.getFileCache.mockReturnValue({
+				frontmatter: { category: "literaturenote", zotero_item_key: "ITEM1", zotero_library_uri: "library" },
+			});
+			const json = await post(app, {
+				action: "open",
+				data: [{ citekey: "new", title: "Work", itemkey: "ITEM1", libraryURI: "library" }],
+			});
+
+			expect(json.results).toMatchObject([{ citekey: "new", status: "error", error: expect.stringContaining("Multiple") }]);
+			expect(askNoteDecision).not.toHaveBeenCalled();
+			expect(created).toEqual([]);
+		});
+
+		it("does not open a same-named note belonging to another item", async () => {
+			const { app, created } = makeApp([`${FOLDER}/new.md`]);
+			app.metadataCache.getFileCache.mockReturnValue({
+				frontmatter: { category: "literaturenote", zotero_item_key: "OTHER", zotero_library_uri: "library" },
+			});
+			const json = await post(app, {
+				action: "open",
+				data: [{ citekey: "new", title: "Work", itemkey: "ITEM1", libraryURI: "library" }],
+			});
+
+			expect(json.results).toMatchObject([{ citekey: "new", status: "error", error: expect.stringContaining("different Zotero item") }]);
+			expect(app.workspace.getLeaf).not.toHaveBeenCalled();
+			expect(created).toEqual([]);
 		});
 
 		it("prompts and creates missing notes when the user chooses Create", async () => {

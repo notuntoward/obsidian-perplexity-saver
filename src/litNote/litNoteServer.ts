@@ -52,6 +52,7 @@ import type { PreservedAttachmentSnapshot } from "./preservedAttachmentInventory
 import type { IdenticalAttachment } from "./attachmentIdentity";
 import { assertAttachmentsUnshared } from "./attachmentSharing";
 import { verifyAttachmentCopy } from "./attachmentMove";
+import { matchingLitNotes } from "./duplicateNotes";
 import { findTranscriptRange, headingsFromText, normalizeTranscriptHeading } from "commons/youtube";
 import type {
 	LitNoteItemResult,
@@ -425,16 +426,21 @@ async function handleCreateBatch(
 		}));
 	}
 
-	const entries = items.map((item) => ({ item, citekey: citekeyOf(item) }));
-	const existingEntries = entries.filter(
-		(e) => e.citekey && existingFile(app, settings, e.citekey)
-	);
+	const entries = items.map((item) => {
+		const entry = { item, citekey: citekeyOf(item) };
+		try {
+			return { ...entry, existing: entry.citekey ? findOpenNote(app, settings, entry) : null, error: undefined };
+		} catch (error) {
+			return { ...entry, existing: null, error: errorMessage(error) };
+		}
+	});
+	const existingEntries = entries.filter((entry) => entry.existing);
 
 	let decision: NoteDecision = "overwrite";
 	let prompted = false;
 	if (existingEntries.length) {
 		for (const e of existingEntries) {
-			const file = existingFile(app, settings, e.citekey);
+			const file = e.existing;
 			if (file) {
 				await openFile(app, file, null, { modifyText: false, transcriptHeading: settings.transcriptHeading, onNoteOpened: settings.onNoteOpened,
 				});
@@ -467,14 +473,14 @@ async function handleCreateBatch(
 	if (decision === "cancel") {
 		return entries.map((e) => ({
 			citekey: e.citekey,
-			status: "skipped" as const,
+			status: e.error ? "error" as const : "skipped" as const,
+			...(e.error ? { error: e.error } : {}),
 		}));
 	}
 
 	const toWriteEntries = entries.filter((entry) => {
-		if (!entry.citekey) return false;
-		const existing = existingFile(app, settings, entry.citekey);
-		if (existing) {
+		if (!entry.citekey || entry.error) return false;
+		if (entry.existing) {
 			return decision === "overwrite";
 		}
 		return true;
@@ -501,14 +507,16 @@ async function handleCreateBatch(
 				}
 				const skippedResults = entries.map((e) => ({
 					citekey: e.citekey,
-					status: "skipped" as const,
+					status: e.error ? "error" as const : "skipped" as const,
+					...(e.error ? { error: e.error } : {}),
 				}));
 				if (prompted) noticeSummary(skippedResults, true);
 				return skippedResults;
 			} else if (formatDecision === "cancel") {
 				const skippedResults = entries.map((e) => ({
 					citekey: e.citekey,
-					status: "skipped" as const,
+					status: e.error ? "error" as const : "skipped" as const,
+					...(e.error ? { error: e.error } : {}),
 				}));
 				if (prompted) noticeSummary(skippedResults, true);
 				return skippedResults;
@@ -532,8 +540,11 @@ async function handleCreateBatch(
 			continue;
 		}
 
-		const existing = existingFile(app, settings, entry.citekey);
 		try {
+			if (entry.error) throw new Error(entry.error);
+			const existing = findOpenNote(app, settings, entry);
+			if (existing?.path !== entry.existing?.path)
+				throw new Error("The matching literature note changed while the request was pending; retry.");
 			if (existing) {
 				if (decision === "skip") {
 					results.push({ citekey: entry.citekey, status: "skipped" });
@@ -751,6 +762,26 @@ interface OpenEntry {
 	item?: ZoteroItemPayload;
 }
 
+function findOpenNote(app: App, settings: LitNoteServerSettings, entry: OpenEntry): TFile | null {
+	const item = entry.item;
+	if (item?.itemkey && item.libraryURI) {
+		const matches = matchingLitNotes(app, settings.litNotesFolder, { itemkey: item.itemkey, libraryURI: item.libraryURI });
+		if (matches.length > 1) throw new Error("Multiple literature notes match this Zotero item; resolve the duplicates before opening it.");
+		if (app.vault.getMarkdownFiles().some((file) =>
+			isDirectChildOfFolder(file, settings.litNotesFolder) && !app.metadataCache.getFileCache(file)))
+			throw new Error("Obsidian has not indexed all literature notes; retry when indexing finishes.");
+		if (matches.length === 1) return matches[0];
+	}
+	const file = existingFile(app, settings, entry.citekey);
+	if (file && item?.itemkey) {
+		const fm = app.metadataCache.getFileCache(file)?.frontmatter;
+		if ((fm?.zotero_item_key && fm.zotero_item_key !== item.itemkey) ||
+			(item.libraryURI && fm?.zotero_library_uri && fm.zotero_library_uri !== item.libraryURI))
+			throw new Error("The note with this citation key belongs to a different Zotero item.");
+	}
+	return file;
+}
+
 async function handleOpenBatch(
 	app: App,
 	settings: LitNoteServerSettings,
@@ -783,20 +814,21 @@ async function handleOpenBatch(
 			});
 			continue;
 		}
-		if (existingFile(app, settings, entry.citekey)) {
-			found.push(entry);
-		} else {
-			missing.push(entry);
+		try {
+			if (findOpenNote(app, settings, entry)) found.push(entry);
+			else missing.push(entry);
+		} catch (err: unknown) {
+			results.push({ citekey: entry.citekey, status: "error", error: errorMessage(err) });
 		}
 	}
 
 	for (const entry of found) {
-		const file = existingFile(app, settings, entry.citekey);
-		if (!file) {
-			missing.push(entry);
-			continue;
-		}
 		try {
+			const file = findOpenNote(app, settings, entry);
+			if (!file) {
+				missing.push(entry);
+				continue;
+			}
 			await openFile(app, file, null, { transcriptHeading: settings.transcriptHeading, onNoteOpened: settings.onNoteOpened,
 			});
 			results.push({ citekey: entry.citekey, status: "opened" });

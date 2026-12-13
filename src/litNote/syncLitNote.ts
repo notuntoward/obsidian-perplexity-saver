@@ -5,6 +5,7 @@ import { buildAliases, buildAttachmentLinks, buildLitNoteFrontmatter } from "./b
 import type { AttachmentProblem } from "./buildLitNote";
 import { findIdenticalAttachments } from "./attachmentIdentity";
 import { attachmentLinkDestination } from "./attachmentLinks";
+import { repairAttachmentRenameLinks } from "./attachmentRenameLinks";
 import type { IdenticalAttachment } from "./attachmentIdentity";
 import { attachmentFingerprint, buildAttachmentMoveCandidate, buildAutomaticAttachmentMoveCandidate, preservedAttachmentMatches, validateTrashNoteFile, verifyAttachmentCopy, verifyAttachmentResourceArchive,
 } from "./attachmentMove";
@@ -43,6 +44,7 @@ export interface SyncResult {
 	identity?: CitekeyConflictDetails;
 	attachmentProblems?: AttachmentProblem[];
 	attachmentMove?: AttachmentMoveCandidate;
+	attachmentRenameLinksChecked?: boolean;
 }
 
 type Prompt = (title: string, message: string, buttons: DecisionButton[], review?: AttachmentReviewRow[], conflict?: CitekeyConflictDetails, bulkSummary?: string) => Promise<NoteDecision>;
@@ -179,23 +181,68 @@ function sameStringMembership(left: unknown, right: unknown): boolean {
 	return leftSet.size === rightSet.size && [...leftSet].every((entry) => rightSet.has(entry));
 }
 
+type SyncOptions = {
+	prepareOnly?: boolean;
+	reconcileCollections?: boolean;
+	expectedContent?: string;
+	expectedIdenticalAttachments?: IdenticalAttachment[];
+	beforeApply?: () => Promise<void> | void;
+	trashIdenticalAttachments?: (pairs: IdenticalAttachment[], notePath: string) => Promise<void>;
+};
+
 export async function syncLitNote(
 	app: App,
 	settings: LitNoteWriterSettings,
 	item: ZoteroItemPayload,
 	mode: "auto" | "metadata",
 	prompt: Prompt,
-	options: {
-		prepareOnly?: boolean;
-		reconcileCollections?: boolean;
-		expectedContent?: string;
-		expectedIdenticalAttachments?: IdenticalAttachment[];
-		beforeApply?: () => Promise<void> | void;
-		trashIdenticalAttachments?: (
-			pairs: IdenticalAttachment[],
-			notePath: string
-		) => Promise<void>;
-	} = {}
+	options: SyncOptions = {}
+): Promise<SyncResult> {
+	const matchingNotes = item.zoteroChanges?.attachmentMoves.length && item.itemkey && item.libraryURI
+		? matchingLitNotes(app, settings.litNotesFolder, { itemkey: item.itemkey, libraryURI: item.libraryURI })
+		: [];
+	const updatedNote = matchingNotes.length === 1 ? matchingNotes[0] : undefined;
+	let prompted = false;
+	const result = await syncLitNoteCore(app, settings, item, mode, async (...args) => {
+		prompted = true;
+		return prompt(...args);
+	}, options);
+	if (!item.zoteroChanges?.attachmentMoves.length) return result;
+	const canPrepare = options.prepareOnly && (result.status === "prepared" || (result.status === "skipped" && !prompted));
+	const canApply = !options.prepareOnly && options.expectedContent !== undefined &&
+		!(prompted && result.status === "skipped") && (result.status === "updated" || result.status === "skipped");
+	if (!canPrepare && !canApply) return result;
+	try {
+		const count = await repairAttachmentRenameLinks(
+			app, item, Boolean(options.prepareOnly), canApply && result.status === "updated" ? updatedNote?.path : undefined
+		);
+		if (canPrepare) {
+			if (result.status !== "skipped") return result;
+			if (!item.itemkey || !item.libraryURI) throw new Error("The Zotero item identity is incomplete.");
+			const notes = matchingLitNotes(app, settings.litNotesFolder, { itemkey: item.itemkey, libraryURI: item.libraryURI });
+			if (notes.length !== 1) throw new Error("The literature note could not be uniquely identified.");
+			return { status: "prepared", citekey: item.citekey, snapshot: await app.vault.read(notes[0]),
+				notePath: notes[0].path, identicalAttachments: [] };
+		}
+		return { ...result, ...(count && result.status === "skipped" ? { status: "updated" as const } : {}),
+			attachmentRenameLinksChecked: true };
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		return {
+			status: "error", citekey: item.citekey, errorTitle: "Attachment link repair needs attention",
+			error: `The note or some links may already have been updated. ${message}`,
+			dialogMessage: `${message}\n\nCheck the affected files, then retry the update.`,
+		};
+	}
+}
+
+async function syncLitNoteCore(
+	app: App,
+	settings: LitNoteWriterSettings,
+	item: ZoteroItemPayload,
+	mode: "auto" | "metadata",
+	prompt: Prompt,
+	options: SyncOptions
 ): Promise<SyncResult> {
 	const citekey = item.citekey?.trim() ?? "";
 	let identity: CitekeyConflictDetails | undefined;
@@ -375,6 +422,21 @@ export async function syncLitNote(
 		});
 	const automaticReconciliation = Boolean(item.automaticAttachments && mode === "auto" && !legacy && !reassociating);
 	const automaticCitekeyChange = automaticReconciliation && Boolean(noteKey) && noteKey !== citekey;
+	if (automaticCitekeyChange && !item.zoteroChanges &&
+		(!Array.isArray(item.attachments) || item.attachments.some((attachment) => attachment.isFile))) {
+		return failure(
+			"Attachment rename history is unavailable",
+			"The companion has no verified attachment history for this citation-key change. No note or vault links were changed.",
+			"Check the attachment and its links before retrying. The companion cannot recover paths it never recorded."
+		);
+	}
+	if (automaticCitekeyChange && item.zoteroChanges && item.zoteroChanges.previousCitekey !== noteKey) {
+		return failure(
+			"Attachment rename history does not match the note",
+			"The companion's previous citation key differs from the note's citation key. No note or vault links were changed.",
+			"Check the Zotero item and its literature note before retrying."
+		);
+	}
 	const filenameMatchesZotero = file.path === target && !legacy && !reassociating;
 	if (
 		noteKey &&
@@ -686,6 +748,28 @@ export async function syncLitNote(
 		checkedTargets.set(targetPath, info);
 		return info;
 	};
+	if (automaticCitekeyChange && app.vault.adapter instanceof FileSystemAdapter) {
+		const root = app.vault.adapter.getBasePath();
+		for (const link of noteOnlyLinks) {
+			const linkPath = attachmentLinkPath(link);
+			if (!linkPath || resolveAttachment(link, file.path)) continue;
+			const previous = parseLinktext(linkPath).path;
+			const hasHistory = item.zoteroChanges?.attachmentMoves.some((move) => {
+				if (!path.isAbsolute(move.from)) return false;
+				const relative = path.relative(root, move.from);
+				if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
+				const vaultPath = normalizePath(relative.split(path.sep).join("/"));
+				return previous === vaultPath || (!previous.includes("/") && previous === path.basename(move.from));
+			});
+			if (!hasHistory) {
+				return failure(
+					"Attachment rename history is unavailable",
+					`The previous attachment ${previous} is missing, but Zotero did not provide its verified old and new paths. No note or vault links were changed.`,
+					"Check the attachment and its links before retrying. The companion cannot recover a path it never recorded."
+				);
+			}
+		}
+	}
 	try {
 		for (const link of oldLinks) {
 			const resolved = resolveAttachment(link, file.path);

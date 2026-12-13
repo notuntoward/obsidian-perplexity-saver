@@ -48,6 +48,7 @@ function fixture(legacy = false) {
 				stat: async () => ({ type: "file", size: 0, mtime: 0, ctime: 0 }),
 			}),
 			getAbstractFileByPath: (p: string) => p === attachment.path ? attachment : p === file.path ? file : null,
+			getFiles: () => [file, attachment],
 			getMarkdownFiles: () => [file],
 			read: async () => body,
 			process: async (_file: TFile, fn: (text: string) => string) => { body = fn(body); },
@@ -1086,7 +1087,7 @@ describe("literature note reconciliation", () => {
 		]);
 	});
 
-	it.each(["marked", "unmarked", "verified-move", "canonical-rename", "changed-identity"])("automatically follows a Zotero citekey change with %s attachment links", async (kind) => {
+	it.each(["marked", "unmarked", "verified-move", "canonical-rename", "no-history", "wrong-history", "changed-identity"])("automatically follows a Zotero citekey change with %s attachment links", async (kind) => {
 		const root = await mkdtemp(path.join(tmpdir(), "saver-key-change-"));
 		const folder = path.join(root, "attachments");
 		await mkdir(folder);
@@ -1110,6 +1111,7 @@ describe("literature note reconciliation", () => {
 				automaticAttachments: true, libraryType: "user", citationKeyCheck: undefined,
 				linkedAttachmentBaseDirectory: folder, linkedAttachmentBaseDirectoryValidated: true,
 				attachments: [{ itemkey: "ATT1", isFile: true, mode: "linked", path: attachmentPath }],
+				...(["canonical-rename", "no-history"].includes(kind) ? {} : { zoteroChanges: { previousCitekey: kind === "wrong-history" ? "another" : "old", attachmentMoves: [] } }),
 			});
 			const lookup = f.app.metadataCache.getFirstLinkpathDest;
 			f.app.metadataCache.getFirstLinkpathDest = (link, origin) => link === "new.pdf" ? lookup("attachments/new.pdf", origin) : lookup(link, origin);
@@ -1121,6 +1123,19 @@ describe("literature note reconciliation", () => {
 			const before = f.getBody();
 			const prompt = vi.fn().mockResolvedValue("cancel");
 			const prepared = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { prepareOnly: true });
+			if (kind === "canonical-rename" || kind === "no-history") {
+				expect(prepared.status).toBe("error");
+				expect(prepared.error).toContain("no verified attachment history");
+				expect(f.getBody()).toBe(before);
+				expect(f.file.path).toBe("lit/old.md");
+				return;
+			}
+			if (kind === "wrong-history") {
+				expect(prepared.status).toBe("error");
+				expect(prepared.error).toContain("previous citation key differs");
+				expect(f.getBody()).toBe(before);
+				return;
+			}
 			expect(prepared.status).toBe("prepared");
 			expect(f.getBody()).toBe(before);
 			expect(f.fm.citekey).toBe("old");
@@ -1212,6 +1227,66 @@ describe("literature note reconciliation", () => {
 			expect(f.getBody()).toContain(`[[attachments/new.html${fragment}|Read]]`);
 			expect(f.getBody()).not.toContain(`[[old.html${fragment}|Read]]`);
 			expect(f.getBody()).not.toBe(before);
+			expect(prompt).not.toHaveBeenCalled();
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("repairs a verified attachment highlight link in another note after a citation-key change", async () => {
+		const root = await mkdtemp(path.join(tmpdir(), "saver-vault-rename-"));
+		try {
+			const folder = path.join(root, "attachments");
+			await mkdir(folder);
+			const newPath = path.join(folder, "new.pdf");
+			await writeFile(newPath, "paper");
+			const f = fixture();
+			const other = Object.assign(new TFile(), { path: "other.md", basename: "other", extension: "md" });
+			const attachment = f.app.vault.getAbstractFileByPath("attachments/new.pdf") as TFile;
+			const original = "[[attachments/old.pdf#page=3&selection=8,0,10,45&color=yellow|Read]]";
+			let otherText = original;
+			const oldCache = f.app.metadataCache.getFileCache;
+			f.app.metadataCache.getFileCache = (file) => file === other
+				? { links: otherText === original ? [{ original, link: "attachments/old.pdf#page=3&selection=8,0,10,45&color=yellow", displayText: "Read",
+					position: { start: { offset: 0, line: 0, col: 0 }, end: { offset: original.length, line: 0, col: original.length } } }] : [] }
+				: oldCache(file);
+			const oldRead = f.app.vault.read;
+			f.app.vault.read = (file) => file === other ? Promise.resolve(otherText) : oldRead(file);
+			const oldProcess = f.app.vault.process;
+			f.app.vault.process = async (file, callback, options) => {
+				if (file === other) return otherText = callback(otherText);
+				return oldProcess(file, callback, options);
+			};
+			f.app.vault.getMarkdownFiles = () => [f.file, other];
+			f.app.vault.getFiles = () => [f.file, other, attachment];
+			const adapter = f.app.vault.adapter as FileSystemAdapter;
+			adapter.getBasePath = () => root;
+			adapter.getFullPath = (filePath) => path.join(root, filePath);
+			adapter.stat = async (filePath) => {
+				try {
+					const info = await stat(path.join(root, filePath));
+					return { type: "file", size: info.size, mtime: info.mtimeMs, ctime: info.ctimeMs };
+				} catch (error) {
+					if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return null;
+					throw error;
+				}
+			};
+			Object.assign(f.item, {
+				automaticAttachments: true, libraryType: "user", citationKeyCheck: undefined,
+				linkedAttachmentBaseDirectory: folder, linkedAttachmentBaseDirectoryValidated: true,
+				attachments: [{ itemkey: "ATT1", isFile: true, mode: "linked", path: newPath }],
+				zoteroChanges: { previousCitekey: "old", attachmentMoves: [{ itemkey: "ATT1", from: path.join(folder, "old.pdf"), to: newPath }] },
+			});
+			const prompt = accept();
+			const prepared = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { prepareOnly: true });
+			const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { expectedContent: prepared.snapshot });
+			expect(result.status).toBe("updated");
+			expect(otherText).toBe("[[attachments/new.pdf#page=3&selection=8,0,10,45&color=yellow|Read]]");
+			expect(prompt).not.toHaveBeenCalled();
+			const retry = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { prepareOnly: true });
+			expect(retry.status).toBe("prepared");
+			const replayed = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt, { expectedContent: retry.snapshot });
+			expect(replayed).toMatchObject({ status: "skipped", attachmentRenameLinksChecked: true });
 			expect(prompt).not.toHaveBeenCalled();
 		} finally {
 			await rm(root, { recursive: true, force: true });
