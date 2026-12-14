@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Perplexity → Obsidian Markdown Exporter (Direct & Robust)
 // @namespace    scott-otterson-obsidian-export-direct
-// @version      8.32
+// @version      8.33
 // @description  One-click Perplexity Markdown capture for Obsidian, with full session prompts and verified responses/sources. No Complexity extension required.
 // @match        https://www.perplexity.ai/*
 // @match        https://perplexity.ai/*
@@ -1213,7 +1213,7 @@
     }
     const ids = new Set();
     return results.map((entry, index) => {
-      let response, sources;
+      let response, sources, imageUrl, imageDescriptions;
       let canceled = false;
       const apiRecord = entry.status === "completed" && typeof entry.text === "string";
       if (apiRecord) {
@@ -1240,6 +1240,27 @@
           }
           response = `Writing to ${filename}`;
           canceled = true;
+        } else if (entry.status === "COMPLETED" && workflow?.status === "WORKFLOW_COMPLETED" &&
+            answers.length === 0 && items.length === 1) {
+          const assets = entry.blocks?.find((b) => b.unified_assets_block)?.unified_assets_block?.assets;
+          const references = items[0].payload?.sources_payload?.asset_uuids;
+          const goals = entry.blocks?.find((b) => b.plan_block)?.plan_block?.goals;
+          const asset = Array.isArray(assets) && assets.length === 1 ? assets[0] : null;
+          const url = typeof asset?.generated_image?.url === "string" ?
+            URL.parse(asset.generated_image.url) : null;
+          const descriptions = Array.isArray(goals) ? new Set(goals.map((goal) => goal.description)) : new Set();
+          imageDescriptions = [...new Set((workflow.steps || [])
+            .map((step) => step.title)
+            .filter((title) => typeof title === "string" && title.trim() &&
+              !/[\r\n]/.test(title) && descriptions.has(title)))];
+          if (!asset || typeof asset.uuid !== "string" || !Array.isArray(references) ||
+              references.length !== 1 || references[0] !== asset.uuid ||
+              !url || url.protocol !== "https:" || url.username || url.password ||
+              !Array.isArray(sources) || sources.length || !imageDescriptions.length) {
+            throw new Error("Generated image session data is incomplete or unsupported.");
+          }
+          response = imageDescriptions[0];
+          imageUrl = url.href;
         } else if (entry.status !== "COMPLETED" || workflow?.status !== "WORKFLOW_COMPLETED" ||
             !answers?.length || answers.some((item) =>
               typeof item.payload?.text_payload?.text !== "string" ||
@@ -1280,7 +1301,8 @@
       }
       ids.add(entry.uuid);
       if (!response.trim()) throw new Error("Session answer is empty.");
-      return { id: entry.uuid, prompt: entry.query_str, response, ...(canceled ? { canceled: true } : {}), sources: sources.map((s) => {
+      return { id: entry.uuid, prompt: entry.query_str, response, ...(canceled ? { canceled: true } : {}),
+        ...(imageUrl ? { imageUrl, imageDescriptions } : {}), sources: sources.map((s) => {
         if (!apiRecord) return { url: s.url };
         // API source URLs can carry an HTML-entity layer absent from native Markdown.
         const decoded = new DOMParser().parseFromString(s.url, "text/html").body.textContent || "";
@@ -1332,21 +1354,28 @@
       throw new Error("Session pagination limit reached before the full conversation was read.");
     }
     const entries = await readPages(false);
-    const hasWorkflowSnapshots = entries.some((entry) => {
+    const imageCandidates = new Set();
+    const hasWorkflowSnapshots = entries.map((entry, index) => {
       if (entry.status !== "completed" || typeof entry.text !== "string") return false;
       const steps = JSON.parse(entry.text);
       const serialized = Array.isArray(steps) && steps.at(-1)?.content?.answer;
       if (typeof serialized !== "string") return false;
       const answer = JSON.parse(serialized);
+      if (answer && answer.answer === "" && !Object.hasOwn(answer, "web_results")) {
+        imageCandidates.add(index);
+      }
       return answer && typeof answer === "object" && Object.hasOwn(answer, "workflow_snapshots");
-    });
-    if (!hasWorkflowSnapshots) return sessionTurnsFromResults(entries);
+    }).some(Boolean);
+    if (!hasWorkflowSnapshots && !imageCandidates.size) return sessionTurnsFromResults(entries);
     const structured = await readPages(true);
     if (structured.length !== entries.length || structured.some((entry, i) =>
       entry.uuid !== entries[i].uuid || entry.query_str !== entries[i].query_str)) {
       throw new Error("Session changed while reading structured conversation data.");
     }
-    return sessionTurnsFromResults(structured).map((turn) => ({ ...turn, computer: true }));
+    if (hasWorkflowSnapshots) {
+      return sessionTurnsFromResults(structured).map((turn) => ({ ...turn, computer: true }));
+    }
+    return sessionTurnsFromResults(entries.map((entry, i) => imageCandidates.has(i) ? structured[i] : entry));
   }
 
   function sessionComparable(text, normalizeLists = false, ignoreFences = false) {
@@ -1547,7 +1576,7 @@
     const responseStart = body.lastIndexOf("\n", actual.map[start] - 1) + 1;
     let response = body.slice(responseStart).trim();
     if (sessionComparable(response, normalizeLists, ignoreFences).stripped !== expected) return fail("answer-line-start");
-    if (turn.canceled && (response !== turn.response ||
+    if ((turn.canceled || turn.imageUrl) && (response !== turn.response ||
         sessionComparable(body.slice(0, responseStart)).stripped !== sessionComparable(turn.prompt).stripped)) {
       return fail("canceled-prompt-mismatch");
     }
@@ -1621,7 +1650,11 @@
         if (boundary.start < offset) continue;
         const chunk = text.slice(offset, boundary.start);
         const reasons = [];
-        const split = matchSessionChunk(chunk, turn, index + 1, reasons);
+        const candidates = turn.imageDescriptions ?
+          turn.imageDescriptions.map((response) => ({ ...turn, response })) : [turn];
+        const matches = candidates.map((candidate) =>
+          matchSessionChunk(chunk, candidate, index + 1, reasons)).filter(Boolean);
+        const split = matches.length === 1 ? matches[0] : null;
         if (split) {
           verified = split;
           offset = boundary.end;
@@ -1665,7 +1698,8 @@
       output.push(
         `<!-- PPLX-TURN ${index + 1} -->\n` +
         `<!-- PPLX-ROLE: prompt -->\n${verified.prompt}\n\n` +
-        `<!-- PPLX-ROLE: ai -->\n${verified.response}\n\n` +
+        `<!-- PPLX-ROLE: ai -->\n${verified.response}` +
+        `${turn.imageUrl ? `\n\n![Generated image](<${turn.imageUrl}>)` : ""}\n\n` +
         `<!-- PPLX-ROLE: sources -->\n${verified.sources || "(none)"}`
       );
     }

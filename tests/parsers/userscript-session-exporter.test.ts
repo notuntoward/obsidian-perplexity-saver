@@ -505,6 +505,59 @@ describe("native session exports", () => {
     expect(trap).not.toHaveBeenCalled();
   });
 
+  it("preserves generated images in otherwise text-based sessions", async () => {
+    const data = [...turns(), {
+      id: "fourth", prompt: "One more question", response: "A final answer.", sources: [],
+    }];
+    data[1] = { id: "image", prompt: "Make a render", response: "Generating a render", sources: [] };
+    const plain = apiEntries(data);
+    plain[1].text = JSON.stringify([{ content: { answer: JSON.stringify({ answer: "" }) } }]);
+    const structured = results(data);
+    const imageEntry = {
+      uuid: "image", query_str: "Make a render", status: "COMPLETED",
+      blocks: [
+        { plan_block: { goals: [{ description: "Planning the render" }, { description: "Generating a render" }] } },
+        { workflow_block: { status: "WORKFLOW_COMPLETED", steps: [
+          { title: "Planning the render", items: [] },
+          { title: "Generating a render", items: [{
+            type: "WORKFLOW_ITEM_TOOL", payload: { sources_payload: { asset_uuids: ["image-id"] } },
+          }] },
+        ] } },
+        { unified_assets_block: { assets: [{
+          uuid: "image-id", generated_image: { url: "https://example.com/render.png" },
+        }] } },
+      ],
+    };
+    Object.assign(structured[1], imageEntry);
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: plain, has_next_page: false }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: structured, has_next_page: false }) });
+    const api = load(fetcher);
+    const native = nativeExport(data).replace(
+      "# \\<q>\n\n> A quoted passage from the answer.\n\n\\</q> What is the total?",
+      "# Make a render",
+    );
+    const extracted = await api.readSessionTurns();
+    const output = api.annotateSessionConversation(native, extracted);
+    const dialog = parsePerplexityDialog(output.text);
+    expect(dialog.turns.map(turn => turn.role)).toEqual(["prompt", "ai", "prompt", "ai", "prompt", "ai", "prompt", "ai"]);
+    expect(dialog.turns[3].rawText).toBe("Generating a render\n\n![Generated image](<https://example.com/render.png>)");
+    expect(dialog.turns[5].citations[0].url).toBe(data[2].sources[0].url);
+    expect(buildNoteBody(dialog).body).toContain("![Generated image](<https://example.com/render.png>)");
+    expect(output.warnings).toEqual([]);
+    expect(() => api.annotateSessionConversation(native.replace("Generating a render", "A different render"), extracted)).toThrow(/verify/i);
+    expect(() => api.annotateSessionConversation(native.replace("# Make a render", "# Different prompt"), extracted)).toThrow(/verify/i);
+    for (const asset of [
+      { uuid: "other-id", generated_image: { url: "https://example.com/render.png" } },
+      { uuid: "image-id", generated_image: { url: "javascript:alert(1)" } },
+    ]) {
+      expect(() => api.sessionTurnsFromResults([{
+        ...imageEntry,
+        blocks: [...imageEntry.blocks.slice(0, 2), { unified_assets_block: { assets: [asset] } }],
+      }])).toThrow(/generated image/i);
+    }
+  });
+
   it("verifies Computer sessions including canceled file-writing turns and renumbered lists", async () => {
     const data = [
       { id: "canceled", prompt: "Write the file", response: "Writing to brief.md", sources: [] },

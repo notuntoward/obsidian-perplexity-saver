@@ -334,6 +334,9 @@ It does not add source-card snippets or titles that the native export omits.
 Version 8.27 supports Computer sessions with completed answers and canceled
 single-file-writing turns when their native export matches the structured data.
 Unsupported or incomplete Computer turns still use the native-file fallback.
+Version 8.33 also preserves a supported generated-image turn as a remote image
+embed after verifying its native description and structured asset. The image is
+not downloaded into the vault, so its URL may stop working.
 Version 8.20 also accepts completed answers that omit the web-source block
 because they did not use web search, including sessions mixing sourced and
 source-free answers. Malformed source blocks and unresolved citations still
