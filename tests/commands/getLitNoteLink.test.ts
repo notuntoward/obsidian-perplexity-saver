@@ -8,6 +8,7 @@ import {
 	registerGetLitNoteLinkCommand,
 } from "../../src/commands/getLitNoteLink";
 import { getLitNoteFiles } from "commons/litnote";
+import { findWikiLinks } from "commons/links";
 import { TFile } from "obsidian";
 
 describe("Get Literature Note Link Command", () => {
@@ -117,7 +118,7 @@ aliases:
 		]);
 	});
 
-	it("builds Level 2 link options in order: title, then aliases, then citekey", () => {
+	it("builds prefixed title and alias options followed by the citekey", () => {
 		const mockFile = Object.assign(Object.create(TFile.prototype), {
 			path: "lit/lit_notes/Chen24.md",
 			basename: "Chen24",
@@ -134,16 +135,16 @@ aliases:
 		expect(options).toHaveLength(4);
 
 		// Option 1: Title
-		expect(options[0].displayText).toBe("Multi-type concept drift detection");
-		expect(options[0].linkText).toBe("[[Chen24|Multi-type concept drift detection]]");
+		expect(options[0].displayText).toBe("Chen24: Multi-type concept drift detection");
+		expect(options[0].linkText).toBe("[[Chen24|Chen24: Multi-type concept drift detection]]");
 
 		// Option 2: Alias 1
-		expect(options[1].displayText).toBe("Multi-type concept drift");
-		expect(options[1].linkText).toBe("[[Chen24|Multi-type concept drift]]");
+		expect(options[1].displayText).toBe("Chen24: Multi-type concept drift");
+		expect(options[1].linkText).toBe("[[Chen24|Chen24: Multi-type concept drift]]");
 
 		// Option 3: Alias 2
-		expect(options[2].displayText).toBe("Drift detection");
-		expect(options[2].linkText).toBe("[[Chen24|Drift detection]]");
+		expect(options[2].displayText).toBe("Chen24: Drift detection");
+		expect(options[2].linkText).toBe("[[Chen24|Chen24: Drift detection]]");
 
 		// Option 4: Citekey
 		expect(options[3].displayText).toBe("Chen24");
@@ -276,6 +277,123 @@ aliases:
 		expect(readSpy).not.toHaveBeenCalled();
 	});
 
+	it("inserts a creator-year and five-word title link through both pickers", () => {
+		const file = Object.assign(Object.create(TFile.prototype), {
+			path: "lit/lit_notes/Chen24drift.md",
+			basename: "Chen24drift",
+			extension: "md",
+			parent: { path: "lit/lit_notes" },
+			stat: { mtime: 1000 },
+		});
+		const notes: LitNoteSelectModal[] = [];
+		const choices: LinkOptionSelectModal[] = [];
+		const noteOpen = vi.spyOn(LitNoteSelectModal.prototype, "open").mockImplementation(function (this: LitNoteSelectModal) {
+			notes.push(this);
+		});
+		const choiceOpen = vi.spyOn(LinkOptionSelectModal.prototype, "open").mockImplementation(function (this: LinkOptionSelectModal) {
+			choices.push(this);
+		});
+		const replaceSelection = vi.fn();
+		const commands: any[] = [];
+		vi.useFakeTimers();
+		try {
+			registerGetLitNoteLinkCommand({
+				app: {
+					vault: { getMarkdownFiles: () => [file] },
+					metadataCache: { getFileCache: () => ({ frontmatter: {
+						category: ["literaturenote"],
+						title: "Multi-type concept drift detection in complex systems",
+						authors: ["Chen, Jane", "Smith, John"],
+						publication_date: "2024-02-12",
+						citekey: "Chen24drift",
+					} }) },
+				} as any,
+				addCommand: (cmd) => commands.push(cmd),
+				settings: { litNotesFolder: "lit/lit_notes" },
+			});
+			commands[0].editorCallback(
+				{ getSelection: () => "", replaceSelection },
+				{ containerEl: { ownerDocument: { defaultView: { setTimeout, clearTimeout } } } }
+			);
+			notes[0].onChooseItem(notes[0].getItems()[0]);
+			vi.runAllTimers();
+			choices[0].onChooseItem(choices[0].getItems()[0], {} as MouseEvent);
+			expect(replaceSelection).toHaveBeenCalledWith(
+				"[[Chen24drift|Chen24: Multi-type concept drift detection in]]"
+			);
+		} finally {
+			noteOpen.mockRestore();
+			choiceOpen.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
+	it("uses parsed creator and date metadata for first-last names, and preserves other options", async () => {
+		const file = Object.assign(Object.create(TFile.prototype), { basename: "FilmKey" });
+		const info = await parseLitNoteInfo({
+			vault: { read: vi.fn().mockResolvedValue(`---
+title: A Brief Film
+authors:
+  - Jane Doe
+publication_date: 1999-01-01
+aliases:
+  - Film alias
+---
+`) },
+		} as any, file);
+		expect(buildLinkOptionsForNote(info).map((option) => option.linkText)).toEqual([
+			"[[FilmKey|Doe99: A Brief Film]]",
+			"[[FilmKey|Doe99: Film alias]]",
+			"[[FilmKey]]",
+		]);
+	});
+
+	it("uses the citekey's creator and two-digit year without author or date metadata", () => {
+		const file = Object.assign(Object.create(TFile.prototype), { basename: "Smith2024aTopic" });
+		const options = buildLinkOptionsForNote({
+			file,
+			title: "A title with more than five words",
+			aliases: ["Another alias"],
+			citekey: "Smith2024aTopic",
+		});
+		expect(options.map((option) => option.linkText)).toEqual([
+			"[[Smith2024aTopic|Smith24: A title with more than]]",
+			"[[Smith2024aTopic|Smith24: A title with more than five words]]",
+			"[[Smith2024aTopic|Smith24: Another alias]]",
+			"[[Smith2024aTopic]]",
+		]);
+	});
+
+	it("keeps title and citekey choices when no creator-year prefix is available", () => {
+		const file = Object.assign(Object.create(TFile.prototype), { basename: "Unknown" });
+		const options = buildLinkOptionsForNote({
+			file,
+			title: "Article title",
+			aliases: [],
+			citekey: "Unknown",
+		});
+		expect(options.map((option) => option.linkText)).toEqual([
+			"[[Unknown|Article title]]",
+			"[[Unknown]]",
+		]);
+	});
+
+	it("keeps the correct destination when title and alias descriptions contain pipes", () => {
+		const file = Object.assign(Object.create(TFile.prototype), { basename: "Example25topic" });
+		const options = buildLinkOptionsForNote({
+			file,
+			title: "A story | A creator | A publication",
+			aliases: ["A story | An alias"],
+			citekey: "Example25topic",
+		});
+		const descriptions = options.slice(0, -1).map((option) => findWikiLinks(option.linkText)[0].link);
+		expect(descriptions).toEqual([
+			{ destination: "Example25topic", text: "Example25: A story - A creator", isWiki: true, isEmbed: false },
+			{ destination: "Example25topic", text: "Example25: A story - A creator - A publication", isWiki: true, isEmbed: false },
+			{ destination: "Example25topic", text: "Example25: A story - An alias", isWiki: true, isEmbed: false },
+		]);
+	});
+
 	it("editorCallback runs synchronously and opens modal immediately without disk reads", () => {
 		const mockFile = Object.assign(Object.create(TFile.prototype), {
 			path: "lit/lit_notes/Chen24.md",
@@ -329,7 +447,10 @@ aliases:
 		openSpy.mockRestore();
 	});
 
-	it("uses selected editor text for the link and skips the link text modal", () => {
+	it.each([
+		["selected text", "[[Chen24|selected text]]"],
+		["selected | text", "[[Chen24|selected - text]]"],
+	])("uses selected editor text for the link and skips the link text modal", (selectedText, expectedLink) => {
 		const mockFile = Object.assign(Object.create(TFile.prototype), {
 			path: "lit/lit_notes/Chen24.md",
 			basename: "Chen24",
@@ -375,7 +496,7 @@ aliases:
 
 		registerGetLitNoteLinkCommand(mockPlugin);
 		commands[0].editorCallback({
-			getSelection: () => "selected text",
+			getSelection: () => selectedText,
 			replaceSelection,
 		}, {});
 
@@ -384,7 +505,7 @@ aliases:
 		expect(openedModal).toBeInstanceOf(LitNoteSelectModal);
 		openedModal.onChooseItem(noteInfo);
 		vi.runAllTimers();
-		expect(replaceSelection).toHaveBeenCalledWith("[[Chen24|selected text]]");
+		expect(replaceSelection).toHaveBeenCalledWith(expectedLink);
 		expect(openLinkTextModal).not.toHaveBeenCalled();
 
 		openNoteModal.mockRestore();

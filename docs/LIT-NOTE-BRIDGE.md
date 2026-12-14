@@ -95,6 +95,10 @@ server in `src/litNote/litNoteServer.ts` (`127.0.0.1:27124`).
   are checked again before applying the cleanup. Short filenames and page links
   are resolved through Obsidian to their actual vault paths before checking
   existence and size; a missing vault-root namesake is not a missing attachment.
+- When Zotero explicitly reports an empty attachment list, preserve existing
+  note links to verified non-empty vault files without flagging them as Zotero
+  differences. An omitted list, missing target, or empty file is not proof of
+  that condition and remains subject to review.
 - Duplicate-file sharing checks ignore missing indexed link targets, but still
   require the duplicate, survivor, and Zotero attachment paths to exist and
   stop on permission errors or actual shared references.

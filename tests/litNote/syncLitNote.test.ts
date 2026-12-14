@@ -120,6 +120,123 @@ async function setUpIdenticalAttachments(f: ReturnType<typeof fixture>): Promise
 }
 
 describe("literature note reconciliation", () => {
+	it.each([
+		{ mode: "auto" as const, automaticAttachments: false },
+		{ mode: "auto" as const, automaticAttachments: true },
+		{ mode: "metadata" as const, automaticAttachments: false },
+	])("preserves an existing note-only attachment without a review when Zotero has no attachments ($mode, automatic=$automaticAttachments)", async ({ mode, automaticAttachments }) => {
+		const f = fixture();
+		f.item.citekey = "old";
+		f.item.attachments = [];
+		if (automaticAttachments) Object.assign(f.item, {
+			automaticAttachments: true, libraryType: "user",
+			linkedAttachmentBaseDirectory: path.resolve("test-vault", "attachments"),
+			linkedAttachmentBaseDirectoryValidated: true,
+		});
+		delete f.fm.zotero_tags;
+		const attachment = Object.assign(new TFile(), { path: "attachments/old.pdf", basename: "old", extension: "pdf" });
+		f.app.metadataCache.getFirstLinkpathDest = (link) =>
+			link === "old.pdf" || link === attachment.path ? attachment : null;
+		f.app.vault.adapter.stat = async (target) => target === attachment.path
+			? { type: "file", size: 25, mtime: 1, ctime: 1 }
+			: null;
+		f.addBodyLink("[[attachments/old.pdf#page=3|Highlight]]", "attachments/old.pdf#page=3");
+		const before = f.getBody();
+		const prompt = accept();
+
+		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, mode, prompt);
+
+		expect(result.status).toBe("updated");
+		expect(f.getBody()).toBe(before);
+		expect(prompt.mock.calls.some(([title]) => title === "Attachment links differ")).toBe(false);
+	});
+
+	it.each(["missing attachment list", "empty file", "missing file"])("still reviews an unverified note attachment with %s", async (condition) => {
+		const f = fixture();
+		f.item.citekey = "old";
+		if (condition === "missing attachment list") delete f.item.attachments;
+		else f.item.attachments = [];
+		const attachment = Object.assign(new TFile(), { path: "attachments/old.pdf", basename: "old", extension: "pdf" });
+		f.app.metadataCache.getFirstLinkpathDest = (link) =>
+			condition !== "missing file" && (link === "old.pdf" || link === attachment.path) ? attachment : null;
+		f.app.vault.adapter.stat = async () => condition === "missing attachment list"
+			? { type: "file", size: 25, mtime: 1, ctime: 1 }
+			: condition === "empty file"
+				? { type: "file", size: 0, mtime: 1, ctime: 1 }
+				: null;
+		const before = f.getBody();
+		const prompt = vi.fn().mockResolvedValue("cancel");
+
+		await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt);
+
+		expect(prompt.mock.calls[0]?.[0]).toBe("Attachment links differ");
+		expect(f.getBody()).toBe(before);
+	});
+
+	it("reports a vault-file check failure without changing the note", async () => {
+		const f = fixture();
+		f.item.citekey = "old";
+		f.item.attachments = [];
+		const attachment = Object.assign(new TFile(), { path: "attachments/old.pdf", extension: "pdf" });
+		f.app.metadataCache.getFirstLinkpathDest = (link) => link === "old.pdf" ? attachment : null;
+		f.app.vault.adapter.stat = async () => { throw new Error("Permission denied"); };
+		const before = f.getBody();
+
+		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", accept());
+
+		expect(result.status).toBe("error");
+		expect(result.error).toContain("Permission denied");
+		expect(f.getBody()).toBe(before);
+	});
+
+	it("explains unresolved attachment choices using distinct file paths instead of raw link markup", async () => {
+		const f = fixture();
+		f.item.citekey = "old";
+		f.addBodyLink("[[old.pdf#page=3|Highlight]]", "old.pdf#page=3");
+		const prompt = vi.fn(async (_title: string, _message: string, buttons: DecisionButton[], review?: AttachmentReviewRow[]): Promise<NoteDecision> =>
+			review ? `review:${JSON.stringify(review.map((row) => row.kind === "add" ? "skip" : row.defaultValue))}`
+				: (buttons.find((button) => button.value === "create")?.value ?? "cancel")
+		);
+
+		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt);
+
+		expect(result.status).toBe("error");
+		expect(result.dialogMessage).toContain("Note link kept: old.pdf");
+		expect(result.dialogMessage).toContain("Zotero attachment not added: attachments/new.pdf");
+		expect(result.dialogMessage).toContain("No files were deleted");
+		expect(result.dialogMessage).toContain("Update Lit Note");
+		expect(result.dialogMessage).not.toContain("[[");
+		expect(result.dialogMessage?.match(/Note link kept: old\.pdf/g)).toHaveLength(1);
+	});
+
+	it("rejects an unreviewed pipe in a Zotero title before a metadata update", async () => {
+		const f = fixture();
+		f.item.title = "Article | Publication";
+		const before = f.getBody();
+		const prompt = accept();
+		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "metadata", prompt);
+
+		expect(result.status).toBe("error");
+		expect(result.error).toContain("Correct the title in Zotero");
+		expect(f.fm.title).toBe("Old title");
+		expect(f.getBody()).toBe(before);
+		expect(prompt).not.toHaveBeenCalled();
+	});
+
+	it("does not block automatic non-title reconciliation for a title containing a pipe", async () => {
+		const f = fixture();
+		Object.assign(f.item, { title: "Article | Publication", citekey: "old", attachments: [] });
+		delete f.fm.zotero_tags;
+		f.setBody(
+			"> [!info]- &nbsp;[**Zotero**](zotero://select/library/items/ABC)<!-- zotero-attachments:start --><!-- zotero-attachments:end -->\n\nPersonal notes.\n"
+		);
+		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", vi.fn());
+
+		expect(result.status).toBe("updated");
+		expect(f.fm.title).toBe("Old title");
+		expect(f.fm.zotero_tags).toEqual([]);
+	});
+
 	it("logs a missing automatic attachment without showing a pop-up", async () => {
 		const root = await mkdtemp(path.join(tmpdir(), "saver-missing-attachment-"));
 		const log = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -1884,7 +2001,7 @@ describe("literature note reconciliation", () => {
 				: title === "Citekeys differ" ? "use-zotero" : "create");
 		const result = await syncLitNote(f.app, { litNotesFolder: "lit" }, f.item, "auto", prompt);
 		expect(result.status).toBe("error");
-		expect(result.error).toContain("[[old.pdf|Read]]");
+		expect(result.error).toContain("Note link kept: old.pdf");
 		expect(f.getBody()).toContain("[[old.pdf|Read]]");
 	});
 

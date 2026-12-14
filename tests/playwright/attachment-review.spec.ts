@@ -274,6 +274,28 @@ test("attachment errors show the path first and align expandable details", async
 	await modal.getByRole("button", { name: "Close" }).click();
 });
 
+test("unresolved attachment choices explain the paths and next step", async ({ page }, testInfo) => {
+	await page.evaluate(() => {
+		const api = (window as Window & { AttachmentReview?: {
+			askNoteDecision: (app: object, title: string, message: string, buttons: object[]) => Promise<string>;
+		} }).AttachmentReview;
+		if (!api) throw new Error("Attachment review bundle is unavailable.");
+		void api.askNoteDecision({}, "Attachment differences remain after update",
+			"The note was updated, but some attachment choices remain unresolved.\n\n- Note link kept: lit/lit_sources/a-very-long-existing-attachment-file-name.pdf\n- Zotero attachment not added: attachments/other.pdf\n\nNo files were deleted for these choices.\n\nIf you intended to keep these differences, close this message. To change them, compare the note with the Zotero item, then run Update Lit Note again.",
+			[{ label: "Close", value: "skip" }]);
+	});
+	const modal = page.locator(".modal");
+	await expect(modal.locator(".lit-note-decision-message ul li")).toHaveCount(2);
+	await expect(modal.getByText("No files were deleted for these choices.")).toBeVisible();
+	await expect(modal.getByText("If you intended to keep these differences", { exact: false })).toBeVisible();
+	for (const width of [1024, 320]) {
+		await page.setViewportSize({ width, height: 768 });
+		expect(await modal.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+		await page.screenshot({ path: testInfo.outputPath(`unresolved-attachments-${width}.png`) });
+	}
+	await modal.getByRole("button", { name: "Close" }).click();
+});
+
 test("bulk move details are a readable list and the next step is explicit", async ({ page }) => {
 	await page.evaluate(() => {
 		const api = (window as Window & { AttachmentReview?: {

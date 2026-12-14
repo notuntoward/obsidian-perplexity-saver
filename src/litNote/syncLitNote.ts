@@ -21,7 +21,7 @@ import { getMainWindow } from "commons/workspace";
 import { setTimeoutIn } from "commons/windows";
 import type { ZoteroItemPayload } from "./types";
 import type { LitNoteWriterSettings } from "./writeLitNote";
-import { litNotesFolderError } from "./writeLitNote";
+import { litNotesFolderError, literatureTitleError } from "./writeLitNote";
 import { METADATA_FIELDS } from "./metadataFields";
 
 const START = "<!-- zotero-attachments:start -->";
@@ -303,6 +303,10 @@ async function syncLitNoteCore(
 			"More than one literature note matches this Zotero item.",
 			"These notes contain the same Zotero item key. Saver cannot choose between them.\n\nOpen the notes side by side and correct their Zotero identities manually. Keep zotero_item_key and zotero_library_uri on the intended literature note; remove those duplicate properties from the other notes if they should no longer be linked to this item.\n\nNo notes or attachments were changed. When only one note matches, Saver rechecks this item's Zotero review automatically."
 		);
+	}
+	if (mode === "metadata") {
+		const titleError = literatureTitleError(item.title);
+		if (titleError) return failure("Zotero title needs correction", titleError);
 	}
 	const file = candidates[0];
 	const fm = app.metadataCache.getFileCache(file)?.frontmatter;
@@ -810,7 +814,23 @@ async function syncLitNoteCore(
 			if (info && (info.type !== "file" || info.size > 0)) throw new Error("An extra attachment target is no longer missing or empty; its link was not removed. Retry.");
 		}
 	};
-	const unmatchedNoteLinks = automaticCitekeyChange ? [] : noteOnlyLinks;
+	const preservedNoteLinks: string[] = [];
+	if (Array.isArray(item.attachments) && item.attachments.length === 0) {
+		try {
+			for (const link of noteOnlyLinks) {
+				const resolved = resolveAttachment(link, file.path);
+				if (!resolved) continue;
+				const info = await checkTarget(resolved.path);
+				if (info?.type === "file" && info.size > 0) preservedNoteLinks.push(link);
+			}
+		} catch (error) {
+			return failure(
+				"Note attachment could not be checked",
+				`Could not check the note's attachment file: ${error instanceof Error ? error.message : String(error)}. Existing links were preserved.`
+			);
+		}
+	}
+	const unmatchedNoteLinks = automaticCitekeyChange ? [] : subtractLinks(noteOnlyLinks, preservedNoteLinks);
 	const unmatchedZoteroLinks = automaticCitekeyChange ? [] : zoteroOnlyLinks;
 	if (automaticAttachments && !automaticCitekeyChange && !obsoleteTargets.size && !unmatchedNoteLinks.length && !unmatchedZoteroLinks.length) {
 		const updatedHeader = relativeHeader;
@@ -912,7 +932,19 @@ async function syncLitNoteCore(
 		return !candidate || !identicalZoteroPaths.has(candidate.path);
 	});
 	const keptLinks: string[] = [];
-	const keptManagedLinks: string[] = [];
+	const keptManagedLinks: string[] = [...preservedNoteLinks];
+	const recordKeptLink = (label: string, linkPath: string | undefined, sourcePath: string): void => {
+		const resolved = linkPath ? attachmentLinkDestination(app, linkPath, sourcePath) : null;
+		const targetPath = resolved?.path ?? (linkPath ? parseLinktext(linkPath).path : "unavailable attachment");
+		const detail = `${label}: ${targetPath}`;
+		if (!keptLinks.includes(detail)) keptLinks.push(detail);
+	};
+	const unresolvedMessage = (updated: boolean): string => [
+		updated ? "The note was updated, but some attachment choices remain unresolved." : "Some attachment choices remain unresolved.",
+		keptLinks.map((link) => `- ${link}`).join("\n"),
+		"No files were deleted for these choices.",
+		"If you intended to keep these differences, close this message. To change them, compare the note with the Zotero item, then run Update Lit Note again.",
+	].join("\n\n");
 	const cached = app.metadataCache.getFileCache(file);
 	const references: ReferenceCache[] = [...(cached?.links ?? []), ...(cached?.embeds ?? [])];
 	const headerLine = content.split(/\r?\n/).findIndex((line) => line === oldHeader);
@@ -1259,19 +1291,19 @@ async function syncLitNoteCore(
 		}
 		removedLinks.forEach((link, index) => {
 			if (selections[index] === "keep") {
-				keptLinks.push(link);
+				recordKeptLink("Note link kept", attachmentLinkPath(link), file.path);
 				keptManagedLinks.push(link);
 			} else removedSelected.push(link);
 		});
 		addedLinks.forEach((link, index) => {
 			if (selections[removedLinks.length + index] === "add") selectedAdditions.push(link);
-			else keptLinks.push(`Zotero attachment not added: ${link}`);
+			else recordKeptLink("Zotero attachment not added", attachmentLinkPath(link), target);
 		});
 		for (let index = 0; index < bodyChoices.length; index++) {
 			const { reference, eligible } = bodyChoices[index];
 			const decision = selections[removedLinks.length + addedLinks.length + index];
 			if (decision === "keep") {
-				keptLinks.push(reference.original);
+				recordKeptLink("Note link kept", reference.link, file.path);
 				continue;
 			}
 			const selected = eligible[Number(decision)];
@@ -1455,7 +1487,7 @@ async function syncLitNoteCore(
 					...failure(
 						"Attachment differences remain",
 						`Attachment differences remain: ${keptLinks.join(", ")}.`,
-						`${keptLinks.join(", ")}\n\nReview these links before reconciling the attachments.`
+						unresolvedMessage(false)
 					),
 					deferUntilChanged: true,
 				}
@@ -1641,7 +1673,7 @@ async function syncLitNoteCore(
 				...failure(
 					"Attachment differences remain after update",
 					`The note was updated, but attachment differences remain: ${keptLinks.join(", ")}. Review them before considering the attachments reconciled.`,
-					`${keptLinks.join(", ")}\n\nThe note was updated. Review these links before considering the attachments reconciled.`
+					unresolvedMessage(true)
 				),
 				deferUntilChanged: true,
 			};

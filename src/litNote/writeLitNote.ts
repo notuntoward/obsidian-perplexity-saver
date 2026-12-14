@@ -19,6 +19,12 @@ export interface LitNoteWriterSettings {
 	transcriptHeading?: string;
 }
 
+export function literatureTitleError(title: string): string | null {
+	return title.includes("|")
+		? "The Zotero title contains a pipe (|). Correct the title in Zotero, then retry. No literature note was changed."
+		: null;
+}
+
 export function litNotesFolderError(folder: string): string | null {
 	const value = folder.trim().replace(/\\/g, "/");
 	const normalized = path.posix.normalize(value);
@@ -213,6 +219,8 @@ export async function writeNote(
 	item: ZoteroItemPayload,
 	existing: TFile | null
 ): Promise<TFile> {
+	const titleError = literatureTitleError(item.title);
+	if (titleError) throw new Error(titleError);
 	const citekey = citekeyOf(item);
 	const notePath = notePathFor(settings, citekey);
 

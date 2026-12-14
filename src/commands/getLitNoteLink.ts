@@ -6,6 +6,8 @@ import type { ZoteroClient } from "../zotero/zoteroClient";
 import { sortByEngagement } from "../litNote/engagementSort";
 import type { ViewTracker } from "../litNote/viewTracker";
 import { extractLitNoteMetadata, readLitNote } from "../litNote/litNoteReader";
+import { truncateTitle } from "../litNote/buildLitNote";
+import { parseName, stripBraces } from "../litNote/bibtexName";
 
 export interface LitNoteInfo {
 	file: TFile;
@@ -13,6 +15,7 @@ export interface LitNoteInfo {
 	aliases: string[];
 	citekey: string;
 	publication_date?: string;
+	authors?: string[];
 	displayText?: string;
 }
 
@@ -53,7 +56,7 @@ export class LitNoteSelectModal extends ItemSuggestModal<LitNoteInfo> {
 }
 
 /**
- * Level 2 Modal: Select link display text option (title, then aliases, then citekey).
+ * Level 2 Modal: Select link display text.
  */
 export class LinkOptionSelectModal extends FuzzySuggestModal<LinkOption> {
 	constructor(
@@ -62,7 +65,7 @@ export class LinkOptionSelectModal extends FuzzySuggestModal<LinkOption> {
 		private onSelectOption: (option: LinkOption) => void
 	) {
 		super(app);
-		this.setPlaceholder("Select link text...");
+		this.setPlaceholder("Select literature note link text...");
 	}
 
 	getItems(): LinkOption[] {
@@ -105,6 +108,7 @@ export function getLitNoteInfo(app: App, file: TFile): LitNoteInfo {
 		aliases: meta.aliases,
 		citekey,
 		publication_date: meta.publication_date,
+		authors: meta.authors,
 		displayText,
 	};
 }
@@ -126,10 +130,15 @@ export async function parseLitNoteInfo(app: App, file: TFile): Promise<LitNoteIn
 			aliases: meta.aliases,
 			citekey,
 			publication_date: meta.publication_date,
+			authors: meta.authors,
 			displayText: title ? `${title} (${key})` : file.basename,
 		};
 	}
 	return getLitNoteInfo(app, file);
+}
+
+function safeLinkDescription(text: string): string {
+	return text.replace(/\s*\|\s*/g, " - ");
 }
 
 export function buildLinkOptionsForNote(note: LitNoteInfo): LinkOption[] {
@@ -137,31 +146,40 @@ export function buildLinkOptionsForNote(note: LitNoteInfo): LinkOption[] {
 	const stem = note.file.basename;
 	const addedTexts = new Set<string>();
 
-	// 1. Note title property first
+	const keyMatch = note.citekey.match(/^([a-zA-Z0-9-]+?)(\d{4}|\d{2})(?!\d)/);
+	let prefix = keyMatch ? `${keyMatch[1]}${keyMatch[2].slice(-2)}` : "";
+	if (!prefix) {
+		const author = note.authors?.find((value) => value.trim());
+		const year = note.publication_date?.match(/^(\d{4})/)?.[1];
+		if (author && year) {
+			const name = parseName(author);
+			const surname = stripBraces([name.von, name.last].filter(Boolean).join(" "));
+			if (surname) prefix = `${surname}${year.slice(-2)}`;
+		}
+	}
+
+	const addDescription = (description: string): void => {
+		const value = description.trim();
+		if (!value) return;
+		const text = safeLinkDescription(prefix && value !== stem ? `${prefix}: ${value}` : value);
+		if (text && !addedTexts.has(text.toLowerCase())) {
+			addedTexts.add(text.toLowerCase());
+			options.push({
+				displayText: text,
+				linkText: text === stem ? `[[${stem}]]` : `[[${stem}|${text}]]`,
+			});
+		}
+	};
+
 	if (note.title) {
-		const text = note.title.trim();
-		if (text && !addedTexts.has(text.toLowerCase())) {
-			addedTexts.add(text.toLowerCase());
-			options.push({
-				displayText: text,
-				linkText: text === stem ? `[[${stem}]]` : `[[${stem}|${text}]]`,
-			});
-		}
+		if (prefix && note.title !== stem) addDescription(truncateTitle(note.title.trim(), 5));
+		addDescription(note.title);
 	}
 
-	// 2. Whatever is in aliases property
 	for (const alias of note.aliases) {
-		const text = alias.trim();
-		if (text && !addedTexts.has(text.toLowerCase())) {
-			addedTexts.add(text.toLowerCase());
-			options.push({
-				displayText: text,
-				linkText: text === stem ? `[[${stem}]]` : `[[${stem}|${text}]]`,
-			});
-		}
+		addDescription(alias);
 	}
 
-	// 3. Citekey / basename last
 	const citekeyText = (note.citekey || note.file.basename).trim();
 	if (citekeyText && !addedTexts.has(citekeyText.toLowerCase())) {
 		addedTexts.add(citekeyText.toLowerCase());
@@ -213,13 +231,13 @@ export function registerGetLitNoteLinkCommand(plugin: {
 				notesInfo,
 				(selectedNote) => {
 					if (selectedText) {
-						editor.replaceSelection(`[[${selectedNote.file.basename}|${selectedText}]]`);
+						editor.replaceSelection(`[[${selectedNote.file.basename}|${safeLinkDescription(selectedText)}]]`);
 						return;
 					}
 
 					const linkOptions = buildLinkOptionsForNote(selectedNote);
 
-					// Level 2: Select Link Text Option (Title -> Aliases -> Citekey)
+					// Level 2: Select link text.
 					const level2Modal = new LinkOptionSelectModal(
 						plugin.app,
 						linkOptions,

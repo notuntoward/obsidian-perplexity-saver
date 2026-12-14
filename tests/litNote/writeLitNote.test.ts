@@ -21,6 +21,25 @@ function makeMockFile(path: string): TFile {
 }
 
 describe("writeLitNote", () => {
+	it("rejects an unreviewed title containing a pipe before creating a note", async () => {
+		const file = makeMockFile("lit/Paper25.md");
+		let created = false;
+		const create = vi.fn(async () => { created = true; return file; });
+		const app = {
+			workspace: { layoutReady: true, trigger: vi.fn() },
+			vault: {
+				getAbstractFileByPath: (p: string) => p === "lit" || (p === file.path && created) ? file : null,
+				create,
+			},
+			fileManager: { processFrontMatter: vi.fn() },
+		} as unknown as App;
+
+		await expect(writeNote(app, { litNotesFolder: "lit" }, {
+			title: "Article | Publication", citekey: "Paper25",
+		}, null)).rejects.toThrow("Correct the title in Zotero");
+		expect(create).not.toHaveBeenCalled();
+	});
+
 	it.each([false, true])("offers an exact overwrite to an optional separate transcript protector (write fails: %s)", async (fails) => {
 		const file = makeMockFile("lit/notes/video.md");
 		const events = new EventEmitter();
