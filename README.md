@@ -308,6 +308,8 @@ completion or timeout and repairs native code fences and restarted list numberin
 in verified prose answers, including answers with citations. Actual code blocks
 are preserved, and changed answer text or sources still fail verification.
 The browser's own downloads popup is separate and must be closed manually.
+Version 8.35 recognizes Perplexity's **Session actions** menu button as well as
+the older **Session options** and **Thread options** labels.
 Version 8.29 excludes citation-like text in fenced examples and inline code from
 source validation; real citations outside code still require matching sources.
 Footnote definitions pasted into a prompt are also kept separate from the

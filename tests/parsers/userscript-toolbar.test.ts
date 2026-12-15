@@ -319,6 +319,29 @@ describe("Direct exporter controls ported from the Complexity workflow", () => {
     expect(selected).toHaveBeenCalledOnce();
   });
 
+  it("opens Session actions without clicking unrelated menus", async () => {
+    const selected = nativeMenu(150);
+    document.querySelector('button[aria-label="Session options"]')!.setAttribute("aria-label", "Session actions");
+    const unrelated = document.createElement("button");
+    unrelated.setAttribute("aria-label", "More actions");
+    unrelated.setAttribute("aria-haspopup", "menu");
+    const click = vi.fn();
+    unrelated.onclick = click;
+    document.querySelector("main")!.prepend(unrelated);
+    const sidebarMenu = document.createElement("button");
+    sidebarMenu.setAttribute("aria-haspopup", "menu");
+    sidebarMenu.onclick = click;
+    document.body.prepend(sidebarMenu);
+    const api = load();
+    const run = api.exportFullThread();
+    await vi.advanceTimersByTimeAsync(250);
+    await run;
+    expect(selected).toHaveBeenCalledOnce();
+    expect(click).not.toHaveBeenCalled();
+    api.finishExport(api.beginExport());
+    expect(button().disabled).toBe(false);
+  });
+
   it("reports a missing trigger, restores the control and allows retry", async () => {
     const api = load();
     api.injectButton();

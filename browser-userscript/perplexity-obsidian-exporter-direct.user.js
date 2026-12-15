@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Perplexity → Obsidian Markdown Exporter (Direct & Robust)
 // @namespace    scott-otterson-obsidian-export-direct
-// @version      8.34
+// @version      8.35
 // @description  One-click Perplexity Markdown capture for Obsidian, with full session prompts and verified responses/sources. No Complexity extension required.
 // @match        https://www.perplexity.ai/*
 // @match        https://perplexity.ai/*
@@ -1967,7 +1967,7 @@
   }
 
   function findNativeMenuTrigger() {
-    return document.querySelector('main button[aria-label="Session options"], main button[aria-label="Thread options"]');
+    return document.querySelector('main button[aria-label="Session options"], main button[aria-label="Thread options"], main button[aria-label="Session actions"]');
   }
 
   async function waitForNativeMarkdownItem(run) {
