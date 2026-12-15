@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Perplexity → Obsidian Markdown Exporter (Direct & Robust)
 // @namespace    scott-otterson-obsidian-export-direct
-// @version      8.33
+// @version      8.34
 // @description  One-click Perplexity Markdown capture for Obsidian, with full session prompts and verified responses/sources. No Complexity extension required.
 // @match        https://www.perplexity.ai/*
 // @match        https://perplexity.ai/*
@@ -1232,13 +1232,22 @@
           (item) => item.type === "WORKFLOW_ITEM_TEXT" && item.variant === "answer"
         );
         if (entry.status === "COMPLETED" && workflow?.status === "WORKFLOW_CANCELED" && answers?.length === 0) {
-          const assets = entry.blocks?.find((b) => b.unified_assets_block)?.unified_assets_block?.assets;
+          const assetBlock = entry.blocks?.find((b) => "unified_assets_block" in b);
+          const assets = assetBlock?.unified_assets_block?.assets;
           const filename = Array.isArray(assets) && assets.length === 1 && assets[0]?.doc_file?.filename;
-          if (typeof filename !== "string" || !filename.trim() || /[\r\n]/.test(filename) ||
-              !Array.isArray(sources) || sources.length) {
-            throw new Error("Canceled session turn data is incomplete or unsupported.");
+          if (typeof filename === "string" && filename.trim() && !/[\r\n]/.test(filename) &&
+              Array.isArray(sources) && !sources.length) {
+            response = `Writing to ${filename}`;
+          } else {
+            const title = workflow.steps?.at(-1)?.title;
+            const goals = entry.blocks?.find((b) => b.plan_block)?.plan_block?.goals;
+            if ((assetBlock && (!Array.isArray(assets) || assets.length)) ||
+                typeof title !== "string" || !title.trim() || /[\r\n]/.test(title) ||
+                !Array.isArray(goals) || !goals.some((goal) => goal?.description === title)) {
+              throw new Error("Canceled session turn data is incomplete or unsupported.");
+            }
+            response = title;
           }
-          response = `Writing to ${filename}`;
           canceled = true;
         } else if (entry.status === "COMPLETED" && workflow?.status === "WORKFLOW_COMPLETED" &&
             answers.length === 0 && items.length === 1) {

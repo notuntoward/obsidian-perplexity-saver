@@ -337,6 +337,10 @@ where it uses the verified structured answer to avoid native list/fence corrupti
 It does not add source-card snippets or titles that the native export omits.
 Version 8.27 supports Computer sessions with completed answers and canceled
 single-file-writing turns when their native export matches the structured data.
+Version 8.34 also supports canceled status-only turns when the final workflow
+title matches a plan goal, no generated assets are present, and the native
+export matches the prompt, status text and sources. Repeated plan titles are
+accepted; uploaded-attachment source links are preserved.
 Unsupported or incomplete Computer turns still use the native-file fallback.
 Version 8.33 also preserves a supported generated-image turn as a remote image
 embed after verifying its native description and structured asset. The image is

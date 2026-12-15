@@ -120,6 +120,25 @@ function attachmentExport() {
   return { data, native };
 }
 
+function canceledStatusEntry(assets?: unknown) {
+  const description = "Checking related repositories";
+  return {
+    uuid: "canceled", query_str: "Review these repositories.\n\nPreserve this final paragraph.", status: "COMPLETED",
+    blocks: [
+      { plan_block: { goals: [{ description }, { description }] } },
+      { workflow_block: { status: "WORKFLOW_CANCELED", steps: [
+        { title: "Planning the review", items: [] },
+        { title: description, items: [{ type: "WORKFLOW_ITEM_CONTENT" }] },
+        { title: description, items: [] },
+      ] } },
+      { web_result_block: { web_results: [{
+        url: "https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/images/123/first/image.jpg",
+      }] } },
+      ...(assets === undefined ? [] : [{ unified_assets_block: { assets } }]),
+    ],
+  };
+}
+
 describe("native session exports", () => {
   it("restores omitted prompts, preserves quoted context, answers and every source", () => {
     const data = turns();
@@ -601,7 +620,78 @@ describe("native session exports", () => {
     expect(() => load().annotateSessionConversation(nativeExport(data).replace("3. Important code", "1. Important code"), data)).toThrow(/verify/i);
   });
 
-  it("rejects canceled turns without exactly one supported file", () => {
+  it("verifies canceled status-only turns with repeated plan titles and uploaded images", async () => {
+    const entry = canceledStatusEntry();
+    const data = turns();
+    data[0] = {
+      id: entry.uuid, prompt: entry.query_str, response: "Checking related repositories",
+      sources: entry.blocks[2].web_result_block!.web_results,
+    };
+    const plain = apiEntries(data).map(item => ({
+      ...item, text: JSON.stringify([{ content: { answer: '{"workflow_snapshots":{}}' } }]),
+    }));
+    const structured = [entry, ...results(data).slice(1)];
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: plain, has_next_page: false }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: structured, has_next_page: false }) });
+    const api = load(fetcher);
+    const extracted = await api.readSessionTurns();
+    const native = `# ${entry.query_str}\n\n` + nativeExport(data)
+      .replace(data[0].sources[0].url, "image.jpg");
+    const output = api.annotateSessionConversation(native, extracted);
+    const dialog = parsePerplexityDialog(output.text);
+    expect(output.warnings).toEqual([]);
+    expect(dialog.turns.map(t => t.role)).toEqual(["prompt", "ai", "prompt", "ai", "prompt", "ai"]);
+    expect(dialog.turns[0].rawText).toBe(entry.query_str);
+    expect(dialog.turns[1].rawText).toBe(data[0].response);
+    expect(output.text).toContain(`[^1_1]: ${data[0].sources[0].url}`);
+    expect(dialog.turns[3].rawText).toContain("Combined, B\\&O and sales make up the total.");
+    expect(dialog.turns[5].rawText).toContain("```md\n---\n# Not another turn\n```");
+    expect(dialog.turns[5].citations[0].url).toBe(data[2].sources[0].url);
+    for (const changed of [
+      native.replace("Review these repositories.", "Review different repositories."),
+      native.replace("Checking related repositories", "A different status"),
+      native.replace("image.jpg", "different.jpg"),
+      native.replace("Checking related repositories", "Unexpected content\n\nChecking related repositories"),
+    ]) {
+      expect(() => api.annotateSessionConversation(changed, extracted)).toThrow(/verify/i);
+    }
+  });
+
+  it("verifies source-free canceled status-only turns with an empty asset list", () => {
+    const entry = canceledStatusEntry([]);
+    entry.blocks[2].web_result_block!.web_results = [];
+    const api = load();
+    const output = api.annotateSessionConversation(
+      `# ${entry.query_str}\n\nChecking related repositories`,
+      api.sessionTurnsFromResults([entry]),
+    );
+    const dialog = parsePerplexityDialog(output.text);
+    expect(dialog.turns.map(t => [t.role, t.rawText])).toEqual([
+      ["prompt", entry.query_str], ["ai", "Checking related repositories"],
+    ]);
+    expect(output.text).toContain("<!-- PPLX-ROLE: sources -->\n(none)");
+  });
+
+  it("rejects canceled status-only turns without a confirmed final title or with unsupported assets", () => {
+    const api = load();
+    for (const change of ["unconfirmed", "empty", "multiline", "missing-plan", "assets", "malformed-assets"]) {
+      const entry = canceledStatusEntry(change === "assets" ?
+        [{ generated_image: { url: "https://example.com/image.png" } }] :
+        change === "malformed-assets" ? null : undefined);
+      const workflow = entry.blocks[1].workflow_block!;
+      if (change === "unconfirmed") workflow.steps.at(-1)!.title = "Unplanned work";
+      if (change === "empty") workflow.steps.at(-1)!.title = "";
+      if (change === "multiline") {
+        workflow.steps.at(-1)!.title = "Checking\nrepositories";
+        entry.blocks[0].plan_block!.goals[0].description = "Checking\nrepositories";
+      }
+      if (change === "missing-plan") entry.blocks.shift();
+      expect(() => api.sessionTurnsFromResults([entry])).toThrow(/canceled/i);
+    }
+  });
+
+  it("rejects canceled turns without a supported file or confirmed status title", () => {
     const entry = {
       uuid: "canceled", query_str: "Write a file", status: "COMPLETED",
       blocks: [{ workflow_block: { status: "WORKFLOW_CANCELED", steps: [] } }],
