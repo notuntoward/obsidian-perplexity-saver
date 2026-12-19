@@ -30,7 +30,7 @@ function helper(name: string) {
 function load(fetcher = vi.fn()) {
   const names = [
     "buildComparableWithMap", "stripLogo", "sessionComparable", "sessionMarkdownMarkers",
-    "sessionTurnsFromResults", "readSessionTurns", "normalizeSourceUrl",
+    "parseSessionApiAnswer", "sessionTurnsFromResults", "readSessionTurns", "normalizeSourceUrl",
     "displaySourceUrl", "sessionSourceMatches", "matchSessionChunk", "cleanSessionCitationLabels",
     "annotateSessionConversation",
   ];
@@ -258,12 +258,53 @@ describe("native session exports", () => {
       sources: [{ url: "https://example.com/pdf-outline" }, { url: "https://example.com/first" }],
     }];
     const native = nativeExport(data)
-      .replace("PDF.js [^1_1]", "PDF.js [^1_1]$$\n5\n$$")
-      .replace("A ready-made tree.[^1_2]", "A ready-made tree.[^1_2]$$\n6\n$$");
+      .replace("PDF.js [^1_2]", () => "PDF.js [^1_2]$$\n5\n$$")
+      .replace("A ready-made tree.[^1_1]", () => "A ready-made tree.[^1_1]$$\n6\n$$");
+    expect(native).toContain("[^1_2]$$\n5\n$$");
+    expect(native).toContain("[^1_1]$$\n6\n$$");
+    const api = load();
+    const output = api.annotateSessionConversation(native, data).text;
+    const dialog = parsePerplexityDialog(output);
+    expect(dialog.turns[1].rawText).toBe(
+      "| Fact | Source |\n| :-- | :-- |\n| PDF.js [^1_2] | A ready-made tree.[^1_1] |",
+    );
+    expect(dialog.turns[1].citations.map(c => c.url)).toEqual(data[0].sources.map(s => s.url));
+    for (const changed of [
+      native.replace("ready-made", "different"),
+      native.replace("https://example.com/first", "https://example.com/wrong"),
+      native.replace("[^1_2]$$\n5\n$$", "[^1_3]$$\n5\n$$"),
+    ]) {
+      expect(() => api.annotateSessionConversation(changed, data)).toThrow(/verify/i);
+    }
+  });
+
+  it("preserves numeric math after a citation when it belongs to the structured answer", () => {
+    const data = [{
+      ...turns()[0],
+      response: "A cited value.[1]$$\n5\n$$\n\nContinue.",
+    }];
+    const output = load().annotateSessionConversation(nativeExport(data), data).text;
+    expect(output).toContain("A cited value.[^1_1]$$\n5\n$$\n\nContinue.");
+  });
+
+  it("preserves numeric math and citation examples inside fenced code", () => {
+    const data = [{
+      ...turns()[0],
+      response: "A cited fact.[1]\n\n```md\nExample [2]$$\n6\n$$\n```\n\nContinue.",
+    }];
+    const output = load().annotateSessionConversation(nativeExport(data), data).text;
+    expect(output).toContain("```md\nExample [^1_2]$$\n6\n$$\n```");
+  });
+
+  it("repairs an artifact without removing different numeric math from the same answer", () => {
+    const data = [{
+      ...turns()[0],
+      response: "| Fact | Value |\n| :-- | :-- |\n| Source [1] | PDF |\n\nA value.[2]$$\n6\n$$",
+    }];
+    const native = nativeExport(data).replace("Source [^1_1]", () => "Source [^1_1]$$\n5\n$$");
     const output = load().annotateSessionConversation(native, data).text;
-    expect(output).not.toContain("$$");
-    expect(output).not.toContain("5\n");
-    expect(output).not.toContain("6\n");
+    expect(output).toContain("| Source [^1_1] | PDF |");
+    expect(output).toContain("A value.[^1_2]$$\n6\n$$");
   });
 
   it("preserves actual math and code instead of treating every dollar block as a citation", () => {
@@ -559,6 +600,46 @@ describe("native session exports", () => {
     expect(trap).not.toHaveBeenCalled();
   });
 
+  it("imports a paginated session with code, tables, and an attachment without dropping content", async () => {
+    const data = [
+      {
+        id: "one", prompt: "Full opening prompt.\n\nA second paragraph.",
+        response: "## Overview\n\nA claim.[1]\n\n```md\n---\n[^9_9]: example\n```",
+        sources: [{ url: "https://example.com/source" }],
+      },
+      {
+        id: "two", prompt: "A follow-up",
+        response: "## Table\n\n| Item | Source |\n| :-- | :-- |\n| Guide | Cited.[1] |",
+        sources: [{ url: "https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/123/style%20guide.md?download=1" }],
+      },
+    ];
+    const entries = apiEntries(data);
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: entries.slice(0, 1), has_next_page: true, next_cursor: "next" }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: entries.slice(1), has_next_page: false }) });
+    const native = [
+      "## Overview\n\nA claim.[^1_1]\n\n```md\n---\n[^9_9]: example\n```\n\n[^1_1]: https://example.com/source",
+      "# A follow-up\n\n## Table\n\n| Item | Source |\n| :-- | :-- |\n| Guide | Cited.[^2_1] |\n\n[^2_1]: style guide.md",
+    ].join("\n\n---\n\n");
+    const api = load(fetcher);
+    const session = await api.readSessionTurns();
+    const dialog = parsePerplexityDialog(api.annotateSessionConversation(native, session).text);
+    expect(dialog.turns.map(turn => turn.role)).toEqual(["prompt", "ai", "prompt", "ai"]);
+    expect(dialog.turns[0].rawText).toBe(data[0].prompt);
+    expect(dialog.turns[1].rawText).toBe("## Overview\n\nA claim.[^1_1]\n\n```md\n---\n[^9_9]: example\n```");
+    expect(dialog.turns[2].rawText).toBe(data[1].prompt);
+    expect(dialog.turns[3].rawText).toBe("## Table\n\n| Item | Source |\n| :-- | :-- |\n| Guide | Cited.[^2_1] |");
+    expect(dialog.turns[1].citations.map(c => c.url)).toEqual([data[0].sources[0].url]);
+    expect(dialog.turns[3].citations.map(c => c.url)).toEqual([data[1].sources[0].url]);
+    for (const changed of [
+      native.replace("A claim", "A different claim"),
+      native.replace("style guide.md", "different.md"),
+      native.replace("Cited.[^2_1]", "Cited.[^2_2]"),
+    ]) {
+      expect(() => api.annotateSessionConversation(changed, session)).toThrow(/verify/i);
+    }
+  });
+
   it("preserves generated images in otherwise text-based sessions", async () => {
     const data = [...turns(), {
       id: "fourth", prompt: "One more question", response: "A final answer.", sources: [],
@@ -745,6 +826,17 @@ describe("native session exports", () => {
       .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: [plain], has_next_page: false }) })
       .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: [structured], has_next_page: false }) });
     await expect(load(fetcher).readSessionTurns()).rejects.toThrow(/changed/i);
+  });
+
+  it("uses complete structured Computer data when a plain entry lacks a serialized answer", async () => {
+    const data = turns().slice(0, 2);
+    const plain = apiEntries(data);
+    plain[0].text = "[]";
+    plain[1].text = JSON.stringify([{ content: { answer: '{"workflow_snapshots":{}}' } }]);
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: plain, has_next_page: false }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ entries: results(data), has_next_page: false }) });
+    expect(await load(fetcher).readSessionTurns()).toEqual(data.map(turn => ({ ...turn, computer: true })));
   });
 
   it("restores native list numbering in cited sessions", () => {

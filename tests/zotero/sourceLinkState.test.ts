@@ -7,6 +7,34 @@ describe("renderSourceLine", () => {
 		expect(line).toBe("[^1_1]: [X](https://example.com/x)");
 	});
 
+	it("escapes fetched HTML-like titles and preserves their text on reparse", () => {
+		const title = "<h1>–<h6> [Heading] & tags";
+		const state = { kind: "raw" as const, url: "https://example.com/headings", title };
+		const line = renderSourceLine("1_4", state, [1], state.url);
+		expect(line).toBe("[^1_4]: [\\<h1\\>–\\<h6\\> \\[Heading\\] \\& tags](https://example.com/headings)");
+		expect(parseSourceLine(line)?.state).toEqual(state);
+		expect(renderSourceLine("1_4", parseSourceLine(line)!.state, [1], state.url)).toBe(line);
+	});
+
+	it("escapes Markdown syntax in Zotero source titles while retaining the title", () => {
+		const state = { kind: "zotero-item" as const, citekey: "KEY1", zotkey: "KEY1", title: "<h1> [Guide]" };
+		const line = renderSourceLine("1_1", state, [1], "");
+		expect(line).toBe("[^1_1]: **[\\<h1\\> \\[Guide\\] ➔ KEY1](zotero://select/library/items/KEY1)**");
+		expect(parseSourceLine(line)?.state).toEqual(state);
+	});
+
+	it("keeps literal Markdown characters and backslashes through repeated rendering", () => {
+		const state = { kind: "raw" as const, url: "https://example.com/x", title: "A \\ B * C _ D ` E" };
+		const line = renderSourceLine("1_1", state, [1], state.url);
+		expect(line).toBe("[^1_1]: [A \\\\ B \\* C \\_ D \\` E](https://example.com/x)");
+		expect(parseSourceLine(line)?.state).toEqual(state);
+	});
+
+	it("keeps a multiline title within its single source definition", () => {
+		const line = renderSourceLine("1_1", { kind: "raw", url: "https://example.com/x", title: "First\r\nSecond" }, [1], "https://example.com/x");
+		expect(line).toBe("[^1_1]: [First Second](https://example.com/x)");
+	});
+
 	it("renders a raw source without title (bare URL)", () => {
 		const line = renderSourceLine("1_3", { kind: "raw", url: "https://example.com/y" }, [1], "https://example.com/y");
 		expect(line).toBe("[^1_3]: <https://example.com/y>");

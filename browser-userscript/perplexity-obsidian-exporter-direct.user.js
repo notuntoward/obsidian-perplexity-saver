@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Perplexity → Obsidian Markdown Exporter (Direct & Robust)
 // @namespace    scott-otterson-obsidian-export-direct
-// @version      8.37
+// @version      8.39
 // @description  One-click Perplexity Markdown capture for Obsidian, with full session prompts and verified responses/sources. No Complexity extension required.
 // @match        https://www.perplexity.ai/*
 // @match        https://perplexity.ai/*
@@ -23,21 +23,6 @@
 
   let pendingExport = null;
   let toolbarStarted = false;
-
-  // Keep track of blobs created for download interception
-  const blobRegistry = new Map();
-  const OrigCreateObjectURL = URL.createObjectURL.bind(URL);
-  URL.createObjectURL = function (obj) {
-    const url = OrigCreateObjectURL(obj);
-    try {
-      if (obj instanceof Blob) {
-        blobRegistry.set(url, obj);
-      }
-    } catch {
-      // Blob interception must not break the page's object URL API.
-    }
-    return url;
-  };
 
   function getSearchRoot() {
     return document.querySelector("main") || document.body;
@@ -1207,6 +1192,16 @@
     return { text: out.join("\n\n"), warnings };
   }
 
+  function parseSessionApiAnswer(entry, allowMissing = false) {
+    const steps = JSON.parse(entry.text);
+    const serialized = Array.isArray(steps) && steps.at(-1)?.content?.answer;
+    if (typeof serialized !== "string") {
+      if (allowMissing) return undefined;
+      throw new Error("Session answer data is unavailable or unsupported.");
+    }
+    return JSON.parse(serialized);
+  }
+
   function sessionTurnsFromResults(results) {
     if (!Array.isArray(results) || results.length === 0 || results.length > 1000) {
       throw new Error("Session conversation data is unavailable or unsupported.");
@@ -1217,10 +1212,7 @@
       let canceled = false;
       const apiRecord = entry.status === "completed" && typeof entry.text === "string";
       if (apiRecord) {
-        const steps = JSON.parse(entry.text);
-        const serialized = Array.isArray(steps) && steps.at(-1)?.content?.answer;
-        if (typeof serialized !== "string") throw new Error("Session answer data is unavailable or unsupported.");
-        const answer = JSON.parse(serialized);
+        const answer = parseSessionApiAnswer(entry);
         response = answer?.answer;
         sources = answer?.web_results;
       } else {
@@ -1366,10 +1358,7 @@
     const imageCandidates = new Set();
     const hasWorkflowSnapshots = entries.map((entry, index) => {
       if (entry.status !== "completed" || typeof entry.text !== "string") return false;
-      const steps = JSON.parse(entry.text);
-      const serialized = Array.isArray(steps) && steps.at(-1)?.content?.answer;
-      if (typeof serialized !== "string") return false;
-      const answer = JSON.parse(serialized);
+      const answer = parseSessionApiAnswer(entry, true);
       if (answer && answer.answer === "" && !Object.hasOwn(answer, "web_results")) {
         imageCandidates.add(index);
       }
@@ -1551,7 +1540,7 @@
     }
     if (remainder.trim()) return fail("source-residue", { residue: remainder.trim().slice(0, 160) });
 
-    const body = chunk.slice(0, sourceStart)
+    let body = chunk.slice(0, sourceStart)
       .replace(/<span style="display:none">[\s\S]*?<\/span>/g, "")
       .replace(/<div align="center">\s*⁂\s*<\/div>/g, "")
       // Native export sometimes turns a named citation into display math,
@@ -1559,11 +1548,15 @@
       .replace(/\$\$[ \t]*\n([^\n]+)\n\$\$(?=\[\^\d+_\d+\])/g, (block, label) =>
         turn.response.includes(`[${label}]`) && !turn.response.includes(block) ? `[${label}]` : block
       )
-      // Native export can append a numeric display-math block directly after
-      // a footnote in table cells. Remove only numbered blocks attached to a
-      // verified citation; preserve real math elsewhere.
-      .replace(/(\[\^\d+_\d+\])[ \t]*\$\$[ \t]*\n\d+[ \t]*\n\$\$/g, "$1")
       .trim();
+    if (expected && !sessionComparable(body, normalizeLists, ignoreFences).stripped.includes(expected)) {
+      // Preserve numeric math present in the structured answer, even when
+      // another citation needs repair; ambiguous cases remain unverified.
+      const genuineNumbers = new Set([...turn.response.matchAll(/\$\$[ \t]*\n(\d+)[ \t]*\n\$\$/g)]
+        .map((match) => match[1]));
+      body = body.replace(/(\[\^\d+_\d+\])[ \t]*\$\$[ \t]*\n(\d+)[ \t]*\n\$\$/g,
+        (block, citation, number) => genuineNumbers.has(number) ? block : citation);
+    }
     const actual = sessionComparable(body, normalizeLists, ignoreFences);
     const start = actual.stripped.indexOf(expected);
     if (!expected) return fail("empty-answer");
@@ -1938,8 +1931,10 @@
 
   function beginExport() {
     if (pendingExport) return pendingExport;
-    const run = { url: location.href, cancelled: false, menuSelected: false, processing: false, timer: null };
+    const run = { url: location.href, cancelled: false, menuSelected: false, processing: false, timer: null,
+      blobs: new Map() };
     pendingExport = run;
+    installExportInterception(run);
     run.timer = setTimeout(() => {
       run.cancelled = true;
       finishExport(run);
@@ -1969,6 +1964,7 @@
       }
     }
     pendingExport = null;
+    restoreExportInterception(run);
     setExportMenuVisible(true);
     injectButton();
   }
@@ -2183,13 +2179,12 @@
     }, 50);
   }
 
-  async function handleCandidateHref(href, anchorEl) {
-    const run = pendingExport || beginExport();
+  async function handleCandidateHref(href, anchorEl, run) {
     run.processing = true;
     let text = null;
     try {
-      if (href.startsWith("blob:") && blobRegistry.has(href)) {
-        text = await blobRegistry.get(href).text();
+      if (href.startsWith("blob:") && run.blobs.has(href)) {
+        text = await run.blobs.get(href).text();
       } else if (href.startsWith("blob:")) {
         const resp = await fetch(href);
         text = await resp.text();
@@ -2202,36 +2197,52 @@
       if (run.cancelled || run.url !== location.href) throw new Error("Conversation changed or export timed out.");
       const success = text !== null && await copyText(text, run);
       if (!success) {
-        OrigAnchorClick.call(anchorEl);
+        run.originalAnchorClick.call(anchorEl);
       } else {
         dismissPerplexityToasts();
       }
     } catch (err) {
       console.error("[PPLX Obsidian Exporter] Could not process export:", err);
       showToast("Could not process export - clipboard unchanged; saving native file instead. See Console.", "error");
-      OrigAnchorClick.call(anchorEl);
+      run.originalAnchorClick.call(anchorEl);
     } finally {
-      blobRegistry.delete(href);
+      run.blobs.delete(href);
       finishExport(run);
     }
   }
 
-  const OrigAnchorClick = HTMLAnchorElement.prototype.click;
-  HTMLAnchorElement.prototype.click = function () {
-    try {
-      const href = this.href || "";
-      const looksLikeExport = isExportDownload(href, this.download);
-      if (looksLikeExport && pendingExport?.menuSelected && !pendingExport.processing &&
-          !pendingExport.cancelled && pendingExport.url === location.href) {
-        handleCandidateHref(href, this);
-        dismissPerplexityToasts();
-        return;
+  function installExportInterception(run) {
+    run.originalCreateObjectURL = URL.createObjectURL;
+    run.originalAnchorClick = HTMLAnchorElement.prototype.click;
+    run.createObjectURL = function (obj) {
+      const url = run.originalCreateObjectURL.call(this, obj);
+      if (pendingExport === run && obj instanceof Blob) run.blobs.set(url, obj);
+      return url;
+    };
+    run.anchorClick = function () {
+      try {
+        const href = this.href || "";
+        const looksLikeExport = isExportDownload(href, this.download);
+        if (looksLikeExport && pendingExport === run && run.menuSelected && !run.processing &&
+            !run.cancelled && run.url === location.href) {
+          handleCandidateHref(href, this, run);
+          dismissPerplexityToasts();
+          return;
+        }
+      } catch (err) {
+        console.error("[PPLX Obsidian Exporter] Intercept error:", err);
       }
-    } catch (err) {
-      console.error("[PPLX Obsidian Exporter] Intercept error:", err);
-    }
-    return OrigAnchorClick.call(this);
-  };
+      return run.originalAnchorClick.call(this);
+    };
+    URL.createObjectURL = run.createObjectURL;
+    HTMLAnchorElement.prototype.click = run.anchorClick;
+  }
+
+  function restoreExportInterception(run) {
+    if (URL.createObjectURL === run.createObjectURL) URL.createObjectURL = run.originalCreateObjectURL;
+    if (HTMLAnchorElement.prototype.click === run.anchorClick) HTMLAnchorElement.prototype.click = run.originalAnchorClick;
+    run.blobs.clear();
+  }
 
   // Listen for clicks on the "Export as Markdown" menu item so we can show
   // a progress toast the instant the user initiates an export — well before

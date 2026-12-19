@@ -209,7 +209,7 @@ Video playback, transcript panels, transcript editing protection and video-note 
 - **Heading lead bias** (default: `0.20`): TF-IDF only. Determines how much to favor sentences closer to the start of the prompt (0 disables it, reasonable range 0.05-0.35).
 
 ### Source Link Title Fetching
-- **Auto-fetch source titles** (default: on): Fetches webpage titles for sources that don't already have one, producing clean markdown links instead of bare URLs.
+- **Auto-fetch source titles** (default: on): Fetches webpage titles for sources that don't already have one, producing Markdown links instead of bare URLs. Markdown and HTML-like characters in titles are escaped so they render as text.
 - **Source title max characters** (default: `100`): Maximum length of a fetched source link title, including a possible ellipsis.
 
 ### Zotero & Literature Note Relinking
@@ -295,6 +295,8 @@ To set up the automated boundary-aligning "Direct" exporter:
 Version 8.30 only intercepts a download after **Export as Markdown** is selected.
 Artifact downloads (including images, ZIP archives, and independently downloaded
 Markdown/text files) remain native downloads and do not trigger clipboard capture.
+Version 8.39 installs download interception only during an export, releases
+retained blobs on completion or timeout, and leaves later page wrappers intact.
 
 Version 8.12 brings back the circular Obsidian icon, purple hover feedback and
 light/dark glass styling from the older Complexity script, without its extension

@@ -8,6 +8,23 @@ function dialog(turns: DialogFile["turns"]): DialogFile {
 }
 
 describe("buildNoteBody", () => {
+	it("keeps HTML-like source titles as text without breaking subsequent footnotes", () => {
+		const d = dialog([{
+			role: "ai",
+			rawText: "First[1] and second[2].",
+			citations: [
+				{ origNum: "1", url: "https://example.com/headings", title: "<h1>–<h6> headings" },
+				{ origNum: "2", url: "https://example.com/next", title: "Next source" },
+			],
+		}]);
+		const { body, sourceLines } = buildNoteBody(d);
+		expect(body).toContain("First[^1_1] and second[^1_2].");
+		expect(sourceLines).toEqual([
+			"[^1_1]: [\\<h1\\>–\\<h6\\> headings](https://example.com/headings)",
+			"[^1_2]: [Next source](https://example.com/next)",
+		]);
+	});
+
 	it("builds a note with # Dialog and # Sources, no turns TOC, prompt+ai sharing one turn number", () => {
 		const d = dialog([
 			{ role: "prompt", rawText: "What is the answer to this question?", citations: [] },

@@ -16,6 +16,8 @@ interface ExportRun {
   cancelled: boolean;
   menuSelected: boolean;
   processing: boolean;
+  blobs: Map<string, { text: () => Promise<string> }>;
+  originalAnchorClick: typeof HTMLAnchorElement.prototype.click;
 }
 
 function load() {
@@ -24,6 +26,7 @@ function load() {
     "applyNativeThemeStyles", "showToast", "updateButtonPosition", "injectButton",
     "setExportMenuVisible", "beginExport", "finishExport", "findNativeMarkdownItem",
     "findNativeMenuTrigger", "waitForNativeMarkdownItem", "exportFullThread", "start",
+    "isExportDownload", "installExportInterception", "restoreExportInterception",
   ];
   const api: {
     injectButton: () => void;
@@ -77,7 +80,11 @@ function nativeMenu(delay = 0) {
 }
 
 describe("Direct exporter controls ported from the Complexity workflow", () => {
+  let originalClick: typeof HTMLAnchorElement.prototype.click;
+  let originalCreateObjectURL: typeof URL.createObjectURL;
   beforeEach(() => {
+    originalClick = HTMLAnchorElement.prototype.click;
+    originalCreateObjectURL = URL.createObjectURL;
     vi.useFakeTimers();
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.stubGlobal("matchMedia", vi.fn(() => ({
@@ -100,6 +107,8 @@ describe("Direct exporter controls ported from the Complexity workflow", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    HTMLAnchorElement.prototype.click = originalClick;
+    URL.createObjectURL = originalCreateObjectURL;
   });
 
   it("leaves artifact downloads untouched and unlocks after requested exports and read failures", async () => {
@@ -125,11 +134,15 @@ describe("Direct exporter controls ported from the Complexity workflow", () => {
     vi.stubGlobal("fetch", fetcher);
     const windowListeners = vi.spyOn(window, "addEventListener");
     const documentListeners = vi.spyOn(document, "addEventListener");
+    const originalAnchorClick = HTMLAnchorElement.prototype.click;
+    const originalCreateObjectURL = URL.createObjectURL;
     try {
       new Function("location", script)({
         href: "https://www.perplexity.ai/session/test", pathname: "/session/test",
         origin: "https://www.perplexity.ai",
       });
+      expect(HTMLAnchorElement.prototype.click).toBe(originalAnchorClick);
+      expect(URL.createObjectURL).toBe(originalCreateObjectURL);
       const control = button();
       const selectMarkdown = () => {
         const menu = document.createElement("div");
@@ -198,6 +211,8 @@ describe("Direct exporter controls ported from the Complexity workflow", () => {
       expect(control.disabled).toBe(false);
       expect(control.getAttribute("aria-busy")).toBe("false");
       expect(download).not.toHaveBeenCalled();
+      expect(HTMLAnchorElement.prototype.click).toBe(originalAnchorClick);
+      expect(URL.createObjectURL).toBe(originalCreateObjectURL);
 
       read.mockRejectedValueOnce(new Error("Cannot read blob"));
       exportBlob();
@@ -206,6 +221,8 @@ describe("Direct exporter controls ported from the Complexity workflow", () => {
       expect(control.disabled).toBe(false);
       expect(clipboard).toHaveBeenCalledOnce();
       expect(document.querySelector("#pplx-clip-toast")?.textContent).toContain("saving native file");
+      expect(HTMLAnchorElement.prototype.click).toBe(originalAnchorClick);
+      expect(URL.createObjectURL).toBe(originalCreateObjectURL);
 
       exportBlob();
       await vi.advanceTimersByTimeAsync(0);
@@ -380,6 +397,48 @@ describe("Direct exporter controls ported from the Complexity workflow", () => {
     expect(document.getElementById("pplx-clip-toast")?.textContent).toContain("timed out");
   });
 
+  it("releases interception and retained blobs when an export times out", async () => {
+    const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:pending");
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const api = load();
+    const run = api.beginExport();
+    expect(URL.createObjectURL).not.toBe(create);
+    expect(HTMLAnchorElement.prototype.click).not.toBe(click);
+    URL.createObjectURL(new Blob(["temporary"]));
+    expect(run.blobs.has("blob:pending")).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(run.blobs.size).toBe(0);
+    expect(URL.createObjectURL).toBe(create);
+    expect(HTMLAnchorElement.prototype.click).toBe(click);
+    expect(button().disabled).toBe(false);
+  });
+
+  it("preserves later page wrappers and makes our retained wrappers inert after export", () => {
+    const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:other");
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const api = load();
+    const run = api.beginExport();
+    const wrappedCreate = URL.createObjectURL;
+    const wrappedClick = HTMLAnchorElement.prototype.click;
+    const laterCreate = (value: Blob | MediaSource) => wrappedCreate.call(URL, value);
+    const laterClick = function (this: HTMLAnchorElement) { return wrappedClick.call(this); };
+    URL.createObjectURL = laterCreate;
+    HTMLAnchorElement.prototype.click = laterClick;
+    api.finishExport(run);
+
+    expect(URL.createObjectURL).toBe(laterCreate);
+    expect(HTMLAnchorElement.prototype.click).toBe(laterClick);
+    const anchor = document.createElement("a");
+    anchor.href = "blob:other";
+    anchor.download = "other.md";
+    anchor.click();
+    expect(click).toHaveBeenCalledOnce();
+    expect(URL.createObjectURL(new Blob(["unrelated"]))).toBe("blob:other");
+    expect(create).toHaveBeenCalledOnce();
+    expect(run.blobs.size).toBe(0);
+  });
+
   it("positions beside the composer and above it when there is no horizontal room", () => {
     const api = load();
     api.injectButton();
@@ -427,14 +486,18 @@ describe("Direct exporter controls ported from the Complexity workflow", () => {
     const originalClick = vi.fn();
     const clipboardCopy = vi.fn(async () => true);
     const blobs = new Map<string, { text: () => Promise<string> }>();
-    const capture: (href: string, anchor: HTMLAnchorElement) => Promise<void> = new Function(
-      "pendingExport", "beginExport", "finishExport", "blobRegistry", "fetch",
-      "copyText", "OrigAnchorClick", "showToast", "dismissPerplexityToasts", "location",
+    const handle: (href: string, anchor: HTMLAnchorElement, run: ExportRun) => Promise<void> = new Function(
+      "finishExport", "fetch", "copyText", "showToast", "dismissPerplexityToasts", "location",
       helper("handleCandidateHref") + "\nreturn handleCandidateHref;",
     )(
-      null, api.beginExport, api.finishExport, blobs, vi.fn(),
-      clipboardCopy, originalClick, api.showToast, vi.fn(), api.location,
+      api.finishExport, vi.fn(), clipboardCopy, api.showToast, vi.fn(), api.location,
     );
+    const capture = (href: string, anchor: HTMLAnchorElement) => {
+      const run = api.beginExport();
+      run.blobs = blobs;
+      run.originalAnchorClick = originalClick;
+      return handle(href, anchor, run);
+    };
     const anchor = document.createElement("a");
     blobs.set("blob:success", { text: async () => "Native Markdown" });
     await capture("blob:success", anchor);
@@ -465,15 +528,16 @@ describe("Direct exporter controls ported from the Complexity workflow", () => {
       api.location.href = "https://www.perplexity.ai/session/other";
       return "Old conversation";
     } }]]);
-    const capture: (href: string, anchor: HTMLAnchorElement) => Promise<void> = new Function(
-      "pendingExport", "beginExport", "finishExport", "blobRegistry", "fetch",
-      "copyText", "OrigAnchorClick", "showToast", "dismissPerplexityToasts", "location",
+    const capture: (href: string, anchor: HTMLAnchorElement, run: ExportRun) => Promise<void> = new Function(
+      "finishExport", "fetch", "copyText", "showToast", "dismissPerplexityToasts", "location",
       helper("handleCandidateHref") + "\nreturn handleCandidateHref;",
     )(
-      null, api.beginExport, api.finishExport, blobs, vi.fn(),
-      clipboardCopy, originalClick, api.showToast, vi.fn(), api.location,
+      api.finishExport, vi.fn(), clipboardCopy, api.showToast, vi.fn(), api.location,
     );
-    await capture("blob:late", document.createElement("a"));
+    const run = api.beginExport();
+    run.blobs = blobs;
+    run.originalAnchorClick = originalClick;
+    await capture("blob:late", document.createElement("a"), run);
     expect(clipboardCopy).not.toHaveBeenCalled();
     expect(originalClick).toHaveBeenCalledOnce();
     expect(button().disabled).toBe(false);

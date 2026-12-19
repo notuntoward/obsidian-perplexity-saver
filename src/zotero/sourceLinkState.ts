@@ -71,13 +71,21 @@ function renderLinkText(state: SourceLinkState): string {
 			const label = state.title
 				? `${state.title} \u2794 ${state.zotkey}`
 				: `${state.citekey}\u2794${state.zotkey}`;
-			return `**[${label}](zotero://select/library/items/${state.zotkey})**`;
+			return `**[${escapeLinkLabel(label)}](zotero://select/library/items/${state.zotkey})**`;
 		}
 		case "raw":
-			return state.title ? `[${state.title}](${state.url})` : `<${state.url}>`;
+			return state.title ? `[${escapeLinkLabel(state.title)}](${state.url})` : `<${state.url}>`;
 		case "native-source-identifier":
 			return `\`${state.text}\``;
 	}
+}
+
+function escapeLinkLabel(label: string): string {
+	return label.replace(/[\r\n]+/g, " ").replace(/[\\`*_[\]<>&]/g, "\\$&");
+}
+
+function unescapeLinkLabel(label: string): string {
+	return label.replace(/\\([\\`*_[\]<>&])/g, "$1");
 }
 
 /**
@@ -128,34 +136,35 @@ export function parseSourceLine(line: string): ParsedSourceLine | null {
 		}
 		state = title ? { kind: "lit-note", citekey, title } : { kind: "lit-note", citekey };
 	} else if (g.url) {
+		const linkTitle = g.title ? unescapeLinkLabel(g.title) : undefined;
 		const zoteroMatch = /^zotero:\/\/select\/library\/items\/(?<zotkey>[^/]+)$/.exec(g.url);
 		if (zoteroMatch && zoteroMatch.groups) {
 			const zotkey = zoteroMatch.groups.zotkey;
 			let citekey = zotkey;
 			let title: string | undefined = undefined;
-			if (g.title) {
-				const arrowIdx = g.title.lastIndexOf(" -> ");
-				const unicodeArrowIdx = g.title.lastIndexOf("\u2794");
+			if (linkTitle) {
+				const arrowIdx = linkTitle.lastIndexOf(" -> ");
+				const unicodeArrowIdx = linkTitle.lastIndexOf("\u2794");
 				if (arrowIdx !== -1) {
-					title = g.title.substring(0, arrowIdx).trim();
-					citekey = g.title.substring(arrowIdx + 4).trim();
+					title = linkTitle.substring(0, arrowIdx).trim();
+					citekey = linkTitle.substring(arrowIdx + 4).trim();
 				} else if (unicodeArrowIdx !== -1) {
 					// A spaced arrow separates "Title ➔ ZOTKEY"; an unspaced
 					// one is the legacy "citekey➔zotkey" title-less fallback.
-					if (g.title.includes(` \u2794 `)) {
-						title = g.title.substring(0, unicodeArrowIdx).trim();
-						citekey = g.title.substring(unicodeArrowIdx + 1).trim();
+					if (linkTitle.includes(` \u2794 `)) {
+						title = linkTitle.substring(0, unicodeArrowIdx).trim();
+						citekey = linkTitle.substring(unicodeArrowIdx + 1).trim();
 					} else {
-						citekey = g.title.substring(0, unicodeArrowIdx).trim();
+						citekey = linkTitle.substring(0, unicodeArrowIdx).trim();
 						title = undefined;
 					}
 				} else {
-					title = g.title.trim();
+					title = linkTitle.trim();
 				}
 			}
 			state = { kind: "zotero-item", citekey, zotkey, title };
 		} else {
-			state = { kind: "raw", url: g.url, title: g.title || undefined };
+			state = { kind: "raw", url: g.url, title: linkTitle };
 			rawUrl = g.url;
 		}
 	} else if (g.bareUrl) {
