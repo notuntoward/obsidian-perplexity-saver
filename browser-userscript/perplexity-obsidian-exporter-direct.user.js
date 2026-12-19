@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Perplexity → Obsidian Markdown Exporter (Direct & Robust)
 // @namespace    scott-otterson-obsidian-export-direct
-// @version      8.35
+// @version      8.37
 // @description  One-click Perplexity Markdown capture for Obsidian, with full session prompts and verified responses/sources. No Complexity extension required.
 // @match        https://www.perplexity.ai/*
 // @match        https://perplexity.ai/*
@@ -1558,20 +1558,28 @@
       // breaking its containing table. Restore only labels confirmed in the answer.
       .replace(/\$\$[ \t]*\n([^\n]+)\n\$\$(?=\[\^\d+_\d+\])/g, (block, label) =>
         turn.response.includes(`[${label}]`) && !turn.response.includes(block) ? `[${label}]` : block
-      ).trim();
+      )
+      // Native export can append a numeric display-math block directly after
+      // a footnote in table cells. Remove only numbered blocks attached to a
+      // verified citation; preserve real math elsewhere.
+      .replace(/(\[\^\d+_\d+\])[ \t]*\$\$[ \t]*\n\d+[ \t]*\n\$\$/g, "$1")
+      .trim();
     const actual = sessionComparable(body, normalizeLists, ignoreFences);
     const start = actual.stripped.indexOf(expected);
     if (!expected) return fail("empty-answer");
     if (start < 0) {
+      const answerStart = actual.stripped.indexOf(expected.slice(0, 80));
+      const actualAnswer = answerStart < 0 ? actual.stripped : actual.stripped.slice(answerStart);
       let common = 0;
-      while (common < expected.length && common < actual.stripped.length &&
-        expected[common] === actual.stripped[common]) common++;
+      while (common < expected.length && common < actualAnswer.length &&
+        expected[common] === actualAnswer[common]) common++;
       return fail("answer-mismatch", {
         expectedLength: expected.length,
         actualLength: actual.stripped.length,
+        answerStart,
         commonPrefix: common,
         expectedAround: expected.slice(Math.max(0, common - 60), common + 120),
-        actualAround: actual.stripped.slice(Math.max(0, common - 60), common + 120),
+        actualAround: actualAnswer.slice(Math.max(0, common - 60), common + 120),
       });
     }
     if (start + expected.length !== actual.stripped.length) {
@@ -1949,9 +1957,15 @@
       const item = findNativeMarkdownItem();
       const trigger = findNativeMenuTrigger();
       if (item || trigger?.getAttribute("aria-expanded") === "true") {
-        (item?.closest('[role="menu"]') || trigger).dispatchEvent(
-          new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true })
-        );
+        const menu = item?.closest('[role="menu"]');
+        const targets = [...new Set([menu, trigger, document].filter(Boolean))];
+        for (const target of targets) {
+          for (const type of ["keydown", "keyup"]) {
+            target.dispatchEvent(new KeyboardEvent(type, {
+              key: "Escape", code: "Escape", bubbles: true, cancelable: true,
+            }));
+          }
+        }
       }
     }
     pendingExport = null;

@@ -251,6 +251,21 @@ describe("native session exports", () => {
     expect(parsePerplexityDialog(output).turns[1].citations[0].url).toBe(data[0].sources[0].url);
   });
 
+  it("removes numeric display-math artifacts immediately after native footnotes in tables", () => {
+    const data = [{
+      ...turns()[0],
+      response: "| Fact | Source |\n| :-- | :-- |\n| PDF.js [2] | A ready-made tree.[1] |",
+      sources: [{ url: "https://example.com/pdf-outline" }, { url: "https://example.com/first" }],
+    }];
+    const native = nativeExport(data)
+      .replace("PDF.js [^1_1]", "PDF.js [^1_1]$$\n5\n$$")
+      .replace("A ready-made tree.[^1_2]", "A ready-made tree.[^1_2]$$\n6\n$$");
+    const output = load().annotateSessionConversation(native, data).text;
+    expect(output).not.toContain("$$");
+    expect(output).not.toContain("5\n");
+    expect(output).not.toContain("6\n");
+  });
+
   it("preserves actual math and code instead of treating every dollar block as a citation", () => {
     const data = [{
       ...turns()[0],
@@ -473,6 +488,26 @@ describe("native session exports", () => {
       expect(sourceCounts).toContain(0);
       expect(sourceCounts).toContain(1);
       expect(payload.attempts[0].reasons[0].reactSources).toBe(2);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("reports the answer mismatch after an exported prompt instead of comparing against the prompt", () => {
+    const data = [{ ...turns()[0], prompt: "A distinct prompt", response: "A".repeat(100) + "expected ending" }];
+    const native = "# A distinct prompt\n\n" + nativeExport(data).replace("expected ending", "different ending");
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(() => load().annotateSessionConversation(native, data)).toThrow(/verify/i);
+      const report = spy.mock.calls.map(call => String(call[0]))
+        .find(message => message.includes("[PPLX Session Diag]"));
+      expect(report).toBeTruthy();
+      const payload = JSON.parse(String(report).slice(String(report).indexOf("{")));
+      const reason = payload.attempts.flatMap((attempt: { reasons: { reason: string }[] }) => attempt.reasons)
+        .find((entry: { reason: string }) => entry.reason === "answer-mismatch");
+      expect(reason.commonPrefix).toBe(100);
+      expect(reason.actualAround).toContain("differentending");
+      expect(reason.expectedAround).toContain("expectedending");
     } finally {
       spy.mockRestore();
     }
